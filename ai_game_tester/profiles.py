@@ -93,9 +93,45 @@ def hardware_settings(p: Profile) -> dict:
     }
 
 
+def check_host_resources(p: Profile) -> None:
+    """開機前確認主機撐得住這個規格。
+    模擬器開機時，Windows 會為它的記憶體預留「認可量」；實體記憶體不夠時會把系統磁碟上的
+    pagefile.sys 擴大。系統磁碟空間不夠時會把磁碟塞滿，連其他模擬器一起出問題。"""
+    import ctypes
+    import os
+    import shutil
+
+    class _Mem(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    need_gb = p.mem_gb + 1   # 模擬器本身的額外開銷
+    try:
+        m = _Mem()
+        m.dwLength = ctypes.sizeof(m)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        commit_free_gb = m.ullAvailPageFile / 2 ** 30   # 不用擴大 pagefile 還能認可的量
+    except (AttributeError, OSError):
+        return   # 非 Windows：不檢查
+    if commit_free_gb >= need_gb + 2:
+        return
+    sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
+    disk_free_gb = shutil.disk_usage(sys_drive).free / 2 ** 30
+    if disk_free_gb < need_gb + 10:
+        raise RuntimeError(
+            f"主機資源不足以開「{p.name}」（{p.mem_gb} GB）：剩餘可認可記憶體 {commit_free_gb:.1f} GB，"
+            f"系統磁碟 {sys_drive} 只剩 {disk_free_gb:.1f} GB，開機時 pagefile 擴大可能把磁碟塞滿。"
+            f"請改用記憶體較小的規格，或先關掉其他模擬器／騰出磁碟空間。")
+
+
 def apply_hardware(index: str, p: Profile, restart: bool = True, log=print) -> str | None:
     """寫入 MuMu 設定並重開實例（只限歸測試台管理的實例）。回傳新的 adb serial。"""
     mumu.require_own(index)
+    if restart:
+        check_host_resources(p)
     values = hardware_settings(p)
     try:
         mumu.set_settings(index, values)
