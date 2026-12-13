@@ -57,6 +57,16 @@ class LogMonitor(threading.Thread):
         self._seen[key] = now
         self.on_event({"kind": kind, "line": line, "context": context or self.tail(80), "time": now})
 
+    def _is_game_line(self, line: str) -> bool:
+        """這行 log 是不是遊戲行程發出的。
+        libc 的 Fatal signal 行只寫行程名稱的最後 15 個字（例如 "(redpixeldungeon)"），
+        所以除了完整套件名稱，也比對 pid 欄位和截斷後的名稱。"""
+        if self.pkg in line or f"({self.pkg[-15:]})" in line:
+            return True
+        pid = self.get_pid()
+        cols = line.split()
+        return bool(pid and len(cols) > 3 and cols[2] == str(pid))
+
     def _line(self, line: str):
         self.buffer.append(line)
         low = line.lower()
@@ -75,7 +85,7 @@ class LogMonitor(threading.Thread):
             self._crash_lines = [line]
             self._crash_deadline = time.time() + 1.5
             return
-        if "Fatal signal" in line and pkg in line:
+        if "Fatal signal" in line and self._is_game_line(line):
             self._emit("native_crash", line, cooldown=10)
             return
         if f"ANR in {pkg}" in line:

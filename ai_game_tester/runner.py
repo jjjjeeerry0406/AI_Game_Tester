@@ -11,6 +11,7 @@ import collections
 import csv
 import io
 import json
+import re
 import statistics
 import threading
 import time
@@ -92,6 +93,7 @@ class TestRun(threading.Thread):
         self._last_px: list | None = None
         self._same_screens = 0
         self._black_since = 0.0
+        self._left_to = ""               # 遊戲被帶離前景時，目前前景的 App
         self._rule_state: dict = {}
         self._net_grace_until = 0.0      # 刻意斷網後的寬限期：此期間的斷線訊息不算 bug
         self._resume_grace_until = 0.0   # 切背景／重開後的寬限期：此期間不判定凍結
@@ -175,10 +177,25 @@ class TestRun(threading.Thread):
                          description="logcat 偵測到 Java 未處理例外，遊戲行程結束。完整堆疊見附檔 log。",
                          repro_steps=steps, log_lines=ev["context"])
         elif kind == "native_crash":
-            sig = line.split("Fatal signal", 1)[-1].split("(", 2)[:2]
-            self.add_bug(category="crash", severity="critical", title=f"原生程式閃退：Fatal signal{'('.join(sig)[:60]}",
-                         description="logcat 偵測到原生（C/C++／引擎）崩潰訊號。見附檔 log 中的 backtrace／tombstone。",
-                         repro_steps=steps, log_lines=ev["context"])
+            m = re.search(r"Fatal signal \d+ \((\w+)\)", line)
+            signame = m.group(1) if m else "signal"
+            tomb = self._read_tombstone()
+            frame = next((l for l in tomb if re.match(r"\s*#00 ", l)), "")
+            where = ""
+            if frame:   # "#00 pc 0000… /vendor/lib64/egl/libEGL_kona.so (glUtilsPackPointerData+633)"
+                lib = re.search(r"(/\S+\.so)", frame)
+                fn = re.search(r"\(([^()+]+)", frame.split(".so", 1)[-1])
+                where = f" 於 {Path(lib.group(1)).name if lib else '?'}" + (f"（{fn.group(1)}）" if fn else "")
+            desc = "logcat 偵測到原生（C/C++／引擎）崩潰訊號，遊戲行程結束。"
+            if tomb:
+                desc += "崩潰報告（tombstone）摘要附在 log 最前面。"
+            if re.search(r"/egl/|libGLES\w*_enc|libOpenglSystem|libvulkan_enc|goldfish|libEGL_emulation", frame):
+                desc += ("崩潰位置在模擬器的繪圖轉譯層（GPU 驅動），可能是模擬器與遊戲的相容性問題，"
+                         "建議換其他規格或用實機確認是否為遊戲本身的 bug。")
+            self.add_bug(category="crash", severity="critical", title=f"原生程式閃退：{signame}{where}"[:120],
+                         description=desc, repro_steps=steps,
+                         log_lines=(["---- tombstone ----"] + tomb + ["", "---- logcat ----"] if tomb else [])
+                         + ev["context"])
         elif kind == "anr":
             self.add_bug(category="freeze", severity="critical", title="ANR：遊戲無回應",
                          description="系統回報 Application Not Responding（主執行緒卡住超過 5 秒）。",
@@ -202,6 +219,25 @@ class TestRun(threading.Thread):
                          title=f"遊戲錯誤訊息：{line.split(': ', 1)[-1][:100]}",
                          description="遊戲在 logcat 輸出錯誤訊息。", repro_steps=steps,
                          log_lines=ev["context"])
+
+    def _read_tombstone(self, wait: float = 4.0) -> list[str]:
+        """讀剛產生的原生崩潰報告（需要 root）。只取 60 秒內、屬於這個遊戲的那一份。"""
+        pkg = self.game.package
+        cmd = ("f=$(ls -t /data/tombstones/tombstone_?? 2>/dev/null | head -1); "
+               "[ -n \"$f\" ] || exit 0; "
+               "[ $(( $(date +%s) - $(stat -c %Y $f) )) -lt 60 ] || exit 0; "
+               f"grep -q '>>> {pkg} <<<' $f || exit 0; "
+               "grep -E '^Timestamp|^pid:|^signal|^Abort|^Cause| +#[0-9]+ ' $f | head -40")
+        deadline = time.time() + wait
+        while True:
+            try:
+                out = self.dev.shell(cmd, timeout=15)
+            except Exception:   # noqa: BLE001
+                return []
+            lines = [l.rstrip() for l in out.splitlines() if l.strip()]
+            if lines or time.time() > deadline:
+                return lines
+            time.sleep(1)
 
     def _note_disruptive(self, a: dict):
         """執行干擾性操作前記下寬限期，避免把測試自己造成的現象當成 bug。"""
@@ -265,13 +301,24 @@ class TestRun(threading.Thread):
             self.add_bug(category="memory", severity="minor", title="系統可用記憶體過低",
                          description=f"系統可用記憶體只剩 {s.sys_avail_mb:.0f} MB，可能導致遊戲被終止。")
 
-    def _check_screen(self, png: bytes):
-        """畫面全黑、或連續多步畫面完全沒變（且有送出操作）。"""
+    def _check_screen(self, png: bytes) -> bool:
+        """畫面全黑、或連續多步畫面完全沒變（且有送出操作）。
+        只在遊戲位於前景時判斷；回傳 False 表示遊戲已不在前景（被帶到別的 App）。"""
+        fg = self.dev.foreground_package()
+        if fg and fg != self.game.package:
+            if fg != self._left_to:
+                self.log(f"操作把遊戲帶離前景，目前在：{fg}（不判斷畫面）")
+                self.history.append(f"[系統] 離開遊戲，前景變成 {fg}")
+            self._left_to = fg
+            self._black_since, self._same_screens, self._last_px = 0.0, 0, None
+            return False
+        self._left_to = ""
         im = Image.open(io.BytesIO(png)).convert("L").resize((64, 64))
         px = list(im.getdata())
-        mean = sum(px) / len(px)
         now = time.time()
-        if mean < 6:
+        # 黑底的遊戲畫面（選單、地城）平均亮度也很低；要「幾乎每個像素都是黑的」才算全黑
+        dark = sum(1 for p in px if p < 12) / len(px)
+        if dark >= 0.995 and max(px) < 40:
             self._black_since = self._black_since or now
             if now - self._black_since > config.BLACK_SCREEN_SECONDS:
                 self.add_bug(category="visual", severity="major", title="畫面全黑",
@@ -289,6 +336,7 @@ class TestRun(threading.Thread):
                              screenshot_png=png, repro_steps=list(self.history)[-6:])
                 self._same_screens = 0
         self._last_px = px
+        return True
 
     # ---------- 主流程 ----------
 
@@ -396,8 +444,9 @@ class TestRun(threading.Thread):
                 except Exception:   # noqa: BLE001
                     pass
             png = self._screenshot()
-            if png:
-                self._check_screen(png)
+            if png and not self._check_screen(png) and self.dev.pid_of(self.game.package):
+                self.dev.launch_app(self.game.package)   # 隨機點擊點出遊戲外 → 拉回遊戲
+                time.sleep(2)
 
     def _assignment_text(self) -> str:
         a = self.assignment

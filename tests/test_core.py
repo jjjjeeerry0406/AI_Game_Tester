@@ -6,6 +6,7 @@ import io
 import json
 import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -18,6 +19,10 @@ class FakeDev:
     def __init__(self, outputs=None):
         self.outputs = outputs or {}
         self.cmds = []
+        self.fg = ""
+
+    def foreground_package(self):
+        return self.fg
 
     def shell(self, cmd, timeout=60, check=False):
         self.cmds.append(cmd)
@@ -185,6 +190,21 @@ class TestLogMonitor(unittest.TestCase):
             "ID: 1 Disconnected - stop()",
         ]), ["game_error"])
 
+    def test_native_crash_with_truncated_process_name(self):
+        from ai_game_tester.monitor import LogMonitor
+        got = []
+        m = LogMonitor(FakeDev(), "com.shatteredpixel.shatteredpixeldungeon", got.append, get_pid=lambda: None)
+        m._line("12-13 22:40:56.912 20601 20640 F libc    : Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), "
+                "fault addr 0x7a1c in tid 20640 (GLThread 12), pid 20601 (redpixeldungeon)")
+        self.assertEqual([e["kind"] for e in got], ["native_crash"])
+
+    def test_native_crash_of_other_app_ignored(self):
+        from ai_game_tester.monitor import LogMonitor
+        got = []
+        m = LogMonitor(FakeDev(), "com.shatteredpixel.shatteredpixeldungeon", got.append, get_pid=lambda: 20601)
+        m._line("12-13 22:40:56.912  3333  3340 F libc    : Fatal signal 6 (SIGABRT), pid 3333 (com.other.app)")
+        self.assertEqual(got, [])
+
 
 class TestDisruptionGrace(unittest.TestCase):
     def _run(self):
@@ -218,6 +238,62 @@ class TestDisruptionGrace(unittest.TestCase):
         r._resume_grace_until = 0                  # 寬限期過後真的凍結 → 照常回報
         r._check_rules(s)
         self.assertEqual([b.category for b in r.bugs.bugs.values()], ["freeze"])
+
+
+class TestScreenAndNativeCrash(unittest.TestCase):
+    def _run(self):
+        from ai_game_tester import games
+        from ai_game_tester.runner import RunOptions, TestRun
+        g = games.Game(id="spd", name="SPD", package="com.shatteredpixel.shatteredpixeldungeon")
+        r = TestRun("9", "x", g, None, RunOptions(), Path(tempfile.mkdtemp()), log=lambda m: None)
+        r.dev = FakeDev()
+        r._screenshot = lambda: None
+        return r
+
+    @staticmethod
+    def _png(draw_text: bool):
+        from PIL import Image, ImageDraw
+        im = Image.new("RGB", (640, 360), (0, 0, 0))
+        if draw_text:   # 黑底選單：中間有亮色文字和圖示
+            d = ImageDraw.Draw(im)
+            d.rectangle((250, 60, 390, 90), fill=(255, 220, 0))
+            for x in range(120, 520, 80):
+                d.rectangle((x, 200, x + 40, 260), fill=(180, 180, 180))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_dark_menu_is_not_black_screen(self):
+        r = self._run()
+        r._black_since = time.time() - 999
+        r._check_screen(self._png(True))
+        self.assertEqual(len(r.bugs.bugs), 0)
+        r._black_since = time.time() - 999         # 真的全黑 → 回報
+        r._check_screen(self._png(False))
+        self.assertEqual([b.title for b in r.bugs.bugs.values()], ["畫面全黑"])
+
+    def test_no_screen_checks_outside_game(self):
+        r = self._run()
+        r.dev.fg = "com.android.vending"
+        r._black_since = time.time() - 999
+        for _ in range(8):
+            self.assertFalse(r._check_screen(self._png(False)))
+        self.assertEqual(len(r.bugs.bugs), 0)
+        self.assertTrue(any("com.android.vending" in h for h in r.history))
+        r.dev.fg = r.game.package
+        self.assertTrue(r._check_screen(self._png(True)))
+
+    def test_native_crash_uses_tombstone(self):
+        r = self._run()
+        r.dev.outputs = {"/data/tombstones": (
+            "signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x7a1c\n"
+            "      #00 pc 000000000001a2b9  /vendor/lib64/egl/libEGL_kona.so (glUtilsPackPointerData+633)\n"
+            "      #01 pc 0000000000043c10  /vendor/lib64/libGLESv2_enc_ext.so (glVertexAttribPointerData_enc_x64+96)\n")}
+        r.on_log_event({"kind": "native_crash", "context": ["ctx"],
+                        "line": "F libc : Fatal signal 11 (SIGSEGV), code 2, pid 20601 (redpixeldungeon)"})
+        (b,) = r.bugs.bugs.values()
+        self.assertEqual(b.title, "原生程式閃退：SIGSEGV 於 libEGL_kona.so（glUtilsPackPointerData）")
+        self.assertIn("模擬器的繪圖轉譯層", b.description)
 
 
 class TestKnowledge(unittest.TestCase):
