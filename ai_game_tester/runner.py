@@ -88,6 +88,8 @@ class TestRun(threading.Thread):
         self._same_screens = 0
         self._black_since = 0.0
         self._rule_state: dict = {}
+        self._net_grace_until = 0.0      # 刻意斷網後的寬限期：此期間的斷線訊息不算 bug
+        self._resume_grace_until = 0.0   # 切背景／重開後的寬限期：此期間不判定凍結
         self._csv = None
         self.t0 = time.time()
 
@@ -181,10 +183,23 @@ class TestRun(threading.Thread):
                              description="遊戲行程結束但沒有明確的閃退堆疊（可能被系統終止或自行退出）。",
                              repro_steps=steps, log_lines=ev["context"])
         elif kind == "game_error":
+            low = line.lower()
+            if time.time() < self._net_grace_until and any(k in low for k in ("connect", "network", "timeout")):
+                self.log("刻意斷網期間的斷線訊息，不列為 bug")
+                return
             self.add_bug(category="network" if "connect" in line.lower() else "other", severity="major",
                          title=f"遊戲錯誤訊息：{line.split(': ', 1)[-1][:100]}",
                          description="遊戲在 logcat 輸出錯誤訊息。", repro_steps=steps,
                          log_lines=ev["context"])
+
+    def _note_disruptive(self, a: dict):
+        """執行干擾性操作前記下寬限期，避免把測試自己造成的現象當成 bug。"""
+        t, ms = a.get("type"), (a.get("ms") or 0) / 1000
+        now = time.time()
+        if t == "network_drop":
+            self._net_grace_until = max(self._net_grace_until, now + ms + 15)
+        elif t in ("background_resume", "relaunch"):
+            self._resume_grace_until = max(self._resume_grace_until, now + ms + 10)
 
     # ---------- 自動規則 ----------
 
@@ -214,7 +229,8 @@ class TestRun(threading.Thread):
                                          f"當時在測：{self.status.feature or '未知'}。",
                              repro_steps=list(self.history)[-6:])
         w = self._window(config.FREEZE_SECONDS)
-        if st.get("continuous") and len(w) >= config.FREEZE_SECONDS * 0.8 and all(x["fps"] == 0 for x in w):
+        if (st.get("continuous") and time.time() >= self._resume_grace_until
+                and len(w) >= config.FREEZE_SECONDS * 0.8 and all(x["fps"] == 0 for x in w)):
             self.add_bug(category="freeze", severity="critical", title="畫面凍結（沒有新畫格）",
                          description=f"遊戲在前景，但 {config.FREEZE_SECONDS} 秒以上沒有輸出任何畫格。",
                          repro_steps=list(self.history)[-6:])
@@ -361,6 +377,7 @@ class TestRun(threading.Thread):
                 if self.stop_event.is_set():
                     return
                 try:
+                    self._note_disruptive(a)
                     desc = act.execute(self.dev, a, self.screen, self.game.package, self.relaunch)
                     self.history.append(f"[隨機] {desc}")
                     self.status.actions += 1
@@ -444,6 +461,7 @@ class TestRun(threading.Thread):
             real = dict(a)
             for k in ("x", "y", "x2", "y2"):
                 real[k] = int(round((a.get(k) or 0) * scale))
+            self._note_disruptive(real)
             try:
                 desc = act.execute(self.dev, real, self.screen, self.game.package, self.relaunch)
             except Exception as e:   # noqa: BLE001

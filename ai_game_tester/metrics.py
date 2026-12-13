@@ -59,6 +59,7 @@ class Sampler(threading.Thread):
         self.stop_event = threading.Event()
         self.t0 = time.time()
         self.layer: str | None = None
+        self._no_frames = 0
         self.last_frame_ts = 0
         self.prev_cpu: tuple[int, int, int] | None = None   # (app jiffies, total, idle)
         self.prev_net: tuple[int, int, float] | None = None
@@ -126,7 +127,13 @@ class Sampler(threading.Thread):
         ts.sort()
         new = [t for t in ts if t > self.last_frame_ts]
         if not new:
+            # 從背景切回來時遊戲會換新圖層，舊圖層停在最後一格 → 連續 2 次沒畫格就重新找，
+            # 避免讀到假的 0 FPS 而誤判凍結
+            self._no_frames += 1
+            if self._no_frames >= 2:
+                self.layer, self._no_frames = None, 0
             return 0.0, 0.0, 0.0, 0
+        self._no_frames = 0
         # 用前一個已知畫格當起點算間隔
         base = [self.last_frame_ts] if self.last_frame_ts and self.last_frame_ts > new[0] - 1e9 else []
         seq = base + new

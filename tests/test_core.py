@@ -149,6 +149,9 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(p50, 16.7, delta=0.1)
         self.assertEqual(jank, 0)
         self.assertEqual(s._frames(), (0.0, 0.0, 0.0, 0))   # 沒有新畫格
+        self.assertEqual(s.layer, "L")
+        s._frames()                                          # 連續第 2 次沒畫格 → 重新找圖層
+        self.assertIsNone(s.layer)
 
     def test_summarize(self):
         rows = [{"t": i, "fps": 60 if i % 10 else 30, "jank": 1, "cpu_app": 20, "mem_mb": 500 + i,
@@ -157,6 +160,64 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(s["mem_peak_mb"], 599)
         self.assertEqual(s["fps_1pct_low"], 10.0)
         self.assertLess(s["fps_avg"], 60)
+
+
+class TestLogMonitor(unittest.TestCase):
+    def _events(self, lines):
+        from ai_game_tester.monitor import LogMonitor
+        got = []
+        m = LogMonitor(FakeDev(), "com.roblox.client", got.append, ["disconnected", "error code:"],
+                       get_pid=lambda: 1954)
+        for line in lines:
+            m._line(line)
+        return [e["kind"] for e in got]
+
+    def test_warning_ignored(self):
+        self.assertEqual(self._events([
+            "12-13 20:39:34.103  1954  2301 I Roblox  : 12:39:34Z,5.8,a2,6,Warning [FLog::CreatorWarning] "
+            "Warning: Disconnected handler discarded",
+            "12-13 20:39:35.103  1954  2301 W Roblox  : Error Code: 277 (logged at warning level)",
+        ]), [])
+
+    def test_real_error_reported(self):
+        self.assertEqual(self._events([
+            "12-13 20:39:43.321  1954  2301 I Roblox  : 12:39:43Z,14.3,80,6 [DFLog::SignalRCoreError] "
+            "ID: 1 Disconnected - stop()",
+        ]), ["game_error"])
+
+
+class TestDisruptionGrace(unittest.TestCase):
+    def _run(self):
+        from ai_game_tester import games
+        from ai_game_tester.runner import RunOptions, TestRun
+        r = TestRun("9", "x", games.ROBLOX, None, RunOptions(), Path(tempfile.mkdtemp()), log=lambda m: None)
+        r.dev = FakeDev()
+        return r
+
+    def test_disconnect_after_network_drop_ignored(self):
+        r = self._run()
+        ev = {"kind": "game_error", "line": "I Roblox : [DFLog::SignalRCoreError] Disconnected - stop()",
+              "context": []}
+        r._note_disruptive({"type": "network_drop", "ms": 3000})
+        r.on_log_event(ev)
+        self.assertEqual(len(r.bugs.bugs), 0)
+        r._net_grace_until = 0                     # 寬限期過後 → 照常回報
+        r.on_log_event(ev)
+        self.assertEqual(len(r.bugs.bugs), 1)
+
+    def test_no_freeze_right_after_resume(self):
+        from ai_game_tester.metrics import Sample
+        r = self._run()
+        r._rule_state["continuous"] = True
+        r._note_disruptive({"type": "background_resume", "ms": 3000})
+        for t in range(30, 45):
+            s = Sample(float(t), 0.0, 0, 0, 0, 10, 50, 500, 900, 0, 0, True, True)
+            r.samples.append(s.__dict__.copy())
+            r._check_rules(s)
+        self.assertEqual(len(r.bugs.bugs), 0)
+        r._resume_grace_until = 0                  # 寬限期過後真的凍結 → 照常回報
+        r._check_rules(s)
+        self.assertEqual([b.category for b in r.bugs.bugs.values()], ["freeze"])
 
 
 class TestAgent(unittest.TestCase):

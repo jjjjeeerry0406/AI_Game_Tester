@@ -91,7 +91,11 @@ class LogMonitor(threading.Thread):
             pid = self.get_pid()
             cols = line.split()
             from_game = (pid and len(cols) > 3 and cols[2] == str(pid)) or pkg.split(".")[-1] in low
-            if from_game:
+            # 警告等級的記錄不算錯誤：logcat 等級 V/D/W，或遊戲自己標成 Warning（Roblox 全用 I 等級輸出）
+            level = cols[4] if len(cols) > 4 else ""
+            msg = line.split(": ", 1)[-1].lower()
+            is_warning = level in ("V", "D", "W") or "warning" in msg
+            if from_game and not is_warning:
                 for p in self.patterns:
                     if p in low:
                         self._emit("game_error", line, cooldown=60)
