@@ -1,0 +1,257 @@
+"""單元測試（不需要模擬器）：python -m unittest discover -s tests"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from ai_game_tester import actions, agent, bugs, metrics, monkey, profiles, report
+
+
+class FakeDev:
+    def __init__(self, outputs=None):
+        self.outputs = outputs or {}
+        self.cmds = []
+
+    def shell(self, cmd, timeout=60, check=False):
+        self.cmds.append(cmd)
+        for k, v in self.outputs.items():
+            if k in cmd:
+                return v
+        return ""
+
+    def tap(self, x, y):
+        self.cmds.append(f"tap {x} {y}")
+
+    def swipe(self, *a, **k):
+        self.cmds.append(f"swipe {a}")
+
+    def long_press(self, x, y, ms):
+        self.cmds.append(f"long {x} {y} {ms}")
+
+    def rapid_tap(self, x, y, n):
+        self.cmds.append(f"rapid {x} {y} {n}")
+
+    def key(self, c):
+        self.cmds.append(f"key {c}")
+
+    def text(self, s):
+        self.cmds.append(f"text {s}")
+
+    def launch_app(self, pkg):
+        self.cmds.append(f"launch {pkg}")
+
+    def ensure_root(self):
+        return True
+
+
+class TestProfiles(unittest.TestCase):
+    def test_hardware_settings(self):
+        p = profiles.PROFILES["low"]
+        s = profiles.hardware_settings(p)
+        self.assertEqual(s["performance_mode"], "custom")
+        self.assertEqual(s["performance_cpu.custom"], 2)
+        self.assertEqual(s["resolution_width.custom"], "720.000000")
+        self.assertEqual(s["gpu_mode"], "low")
+
+    def test_mem_snaps_to_allowed_step(self):
+        p = profiles.Profile("x", "x", 2, 2.4, 720, 1280, 320, "low", 30, "b", "m")
+        self.assertEqual(profiles.hardware_settings(p)["performance_mem.custom"], "2.000000")
+
+    def test_all_profiles_valid(self):
+        for p in profiles.PROFILES.values():
+            self.assertIn(p.gpu, ("low", "middle", "high"))
+            self.assertIn(p.network, profiles.NETWORKS)
+            self.assertTrue(380 <= p.width <= 4096 and 380 <= p.height <= 4096)
+
+
+class TestMonkey(unittest.TestCase):
+    def test_actions_in_bounds(self):
+        rnd = random.Random(1)
+        for _ in range(200):
+            for a in monkey.actions(1600, 900, "high", rnd):
+                self.assertIn(a["type"], agent.ACTION_TYPES)
+                self.assertTrue(0 <= a["x"] < 1600 and 0 <= a["y"] < 900, a)
+
+    def test_no_disruptive(self):
+        rnd = random.Random(2)
+        for _ in range(300):
+            for a in monkey.actions(1000, 1000, "high", rnd, allow_disruptive=False):
+                self.assertNotIn(a["type"], ("background_resume", "network_drop"))
+
+
+class TestActions(unittest.TestCase):
+    def test_clamp_and_execute(self):
+        d = FakeDev()
+        desc = actions.execute(d, {"type": "tap", "x": 5000, "y": -3}, (1600, 900), "pkg", lambda: None)
+        self.assertEqual(desc, "tap(1599,0)")
+        actions.execute(d, {"type": "rapid_tap", "x": 10, "y": 10, "count": 999}, (100, 100), "pkg", lambda: None)
+        self.assertIn("rapid 10 10 100", d.cmds)
+
+    def test_network_drop_keeps_adb_and_self_restores(self):
+        d = FakeDev({"ip route": "8.8.8.8 via 10.0.2.2 dev wlan0 src 10.0.2.15"})
+        actions.execute(d, {"type": "network_drop", "ms": 1000}, (100, 100), "pkg", lambda: None)
+        cmd = d.cmds[-1]
+        self.assertIn("--dport 5555 -j RETURN", cmd)                     # adb 放行
+        self.assertLess(cmd.index("5555"), cmd.index("-A AGT_DROP -j DROP"))
+        self.assertIn("nohup sh -c 'sleep 1;", cmd)                       # 模擬器內自動恢復
+
+
+class TestBugs(unittest.TestCase):
+    def test_dedupe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = bugs.BugStore(Path(tmp), "mumu-2", "低階")
+            b1, new1 = st.add(category="performance", title="FPS 持續低於 20（平均 12）", description="a")
+            b2, new2 = st.add(category="performance", title="FPS 持續低於 20（平均 15）", description="b",
+                              severity="critical")
+            self.assertTrue(new1)
+            self.assertFalse(new2)
+            self.assertEqual(b1.occurrences, 2)
+            self.assertEqual(b1.severity, "critical")
+            data = json.loads((Path(tmp) / "bugs.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(data), 1)
+
+    def test_load_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "run1" / "mumu-2_low"
+            st = bugs.BugStore(d, "mumu-2", "低階")
+            st.add(category="crash", title="閃退", description="x", screenshot_png=b"\x89PNG fake")
+            rows = bugs.load_all(Path(tmp))
+            self.assertEqual(rows[0]["_run"], "run1")
+            self.assertTrue((d / rows[0]["screenshot"]).exists())
+
+
+class TestMetrics(unittest.TestCase):
+    def test_find_layer_android15(self):
+        out = ("RequestedLayerState{a71811a SurfaceView[com.x.game/com.x.Main]#165 parentId=164 z=-2}\n"
+               "RequestedLayerState{Background for a71811a SurfaceView[com.x.game/com.x.Main]#167 parentId=165}\n"
+               "RequestedLayerState{a71811a SurfaceView[com.x.game/com.x.Main](BLAST)#166 parentId=165}\n")
+        self.assertEqual(metrics.find_layer(FakeDev({"--list": out}), "com.x.game"),
+                         "a71811a SurfaceView[com.x.game/com.x.Main](BLAST)#166")
+
+    def test_find_layer_legacy(self):
+        out = "SurfaceView - com.x.game/com.x.Main#0\ncom.x.game/com.x.Main#1\n"
+        self.assertEqual(metrics.find_layer(FakeDev({"--list": out}), "com.x.game"), "SurfaceView - com.x.game/com.x.Main#0")
+
+    def test_frames_fps(self):
+        ts = [1_000_000_000 + i * 16_666_667 for i in range(61)]
+        out = "16666666\n" + "".join(f"{t} {t} {t}\n" for t in ts) + f"0 {metrics.PENDING} 0\n"
+        s = metrics.Sampler(FakeDev({"--latency": out}), "com.x.game", lambda x: None)
+        s.layer = "L"
+        fps, p50, fmax, jank = s._frames()
+        self.assertAlmostEqual(fps, 60, delta=0.5)
+        self.assertAlmostEqual(p50, 16.7, delta=0.1)
+        self.assertEqual(jank, 0)
+        self.assertEqual(s._frames(), (0.0, 0.0, 0.0, 0))   # 沒有新畫格
+
+    def test_summarize(self):
+        rows = [{"t": i, "fps": 60 if i % 10 else 30, "jank": 1, "cpu_app": 20, "mem_mb": 500 + i,
+                 "net_rx_kbs": 1, "running": True} for i in range(100)]
+        s = metrics.summarize(rows, [16.7] * 990 + [100] * 10)
+        self.assertEqual(s["mem_peak_mb"], 599)
+        self.assertEqual(s["fps_1pct_low"], 10.0)
+        self.assertLess(s["fps_avg"], 60)
+
+
+class TestAgent(unittest.TestCase):
+    def test_prepare_image_scale(self):
+        im = Image.new("RGB", (900, 1600), "white")
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        b64, scale, size = agent.prepare_image(buf.getvalue(), 1024)
+        self.assertEqual(size, (576, 1024))
+        self.assertAlmostEqual(scale, 1600 / 1024)
+
+    def test_schema_strict(self):
+        def check(node):
+            if node.get("type") == "object":
+                self.assertFalse(node.get("additionalProperties", True))
+                self.assertEqual(set(node["required"]), set(node["properties"]))
+                for v in node["properties"].values():
+                    check(v)
+            if node.get("type") == "array":
+                check(node["items"])
+        check(agent.SCHEMA)
+
+
+class TestReport(unittest.TestCase):
+    def test_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            for name, pid, fps in (("mumu-2_low", "low", 24), ("mumu-3_flagship", "flagship", 60)):
+                d = run / name
+                st = bugs.BugStore(d, name.split("_")[0], pid)
+                st.add(category="ui", title="按鈕文字被截斷", description="<script>x</script>", source="ai")
+                with open(d / "metrics.csv", "w", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=["t", "fps", "cpu_app", "mem_mb", "running"])
+                    w.writeheader()
+                    for t in range(0, 120, 1):
+                        w.writerow({"t": t, "fps": fps, "cpu_app": 30, "mem_mb": 800, "running": True})
+                (d / "summary.json").write_text(json.dumps({
+                    "instance": name.split("_")[0], "game": "Roblox", "mode": "hybrid", "started": 0,
+                    "profile": profiles.PROFILES[pid].to_dict(), "metrics": {"fps_avg": fps}, "restarts": 0}),
+                    encoding="utf-8")
+            html = report.build(run).read_text(encoding="utf-8")
+            self.assertIn("規格比較", html)
+            self.assertIn("&lt;script&gt;", html)      # 內容有跳脫
+            self.assertIn("旗艦手機", html)
+
+    def test_verdict(self):
+        self.assertEqual(report.verdict({"fps_avg": 58, "fps_1pct_low": 40}, [])[0], "good")
+        self.assertEqual(report.verdict({"fps_avg": 58}, [{"severity": "critical"}])[0], "critical")
+        self.assertEqual(report.verdict({"fps_avg": 25}, [])[0], "warning")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestAgentDecide(unittest.TestCase):
+    def _tester(self, response):
+        from types import SimpleNamespace as NS
+        t = agent.ClaudeTester.__new__(agent.ClaudeTester)
+        import anthropic
+        t.anthropic, t.model, t.effort, t.system, t.log = anthropic, "claude-opus-5-5", "medium", "s", lambda m: None
+        t.usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "calls": 0}
+        t.disabled_reason, t.use_fallbacks = "", True
+        calls = []
+
+        def create(**kw):
+            calls.append(kw)
+            return response
+        t.client = NS(beta=NS(messages=NS(create=create)), messages=NS(create=create))
+        return t, calls
+
+    def _png(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (1600, 900)).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_parse_and_filter(self):
+        from types import SimpleNamespace as NS
+        body = {"screen": "s", "state": "in_game", "feature": "jump", "plan": "p", "bugs": [], "features_seen": [],
+                "actions": [{"type": "tap", "x": 10, "y": 20, "x2": 0, "y2": 0, "ms": 0, "count": 0, "text": ""},
+                            {"type": "evil", "x": 0, "y": 0, "x2": 0, "y2": 0, "ms": 0, "count": 0, "text": ""}]}
+        resp = NS(stop_reason="end_turn", content=[NS(type="text", text=json.dumps(body))],
+                  usage=NS(input_tokens=1000, output_tokens=200, cache_read_input_tokens=0,
+                           cache_creation_input_tokens=0))
+        t, calls = self._tester(resp)
+        d, scale = t.decide(self._png(), "ctx")
+        self.assertEqual([a["type"] for a in d["actions"]], ["tap"])
+        self.assertAlmostEqual(scale, 1600 / 1024)
+        self.assertEqual(calls[0]["fallbacks"], "default")
+        self.assertEqual(calls[0]["output_config"]["format"]["type"], "json_schema")
+        self.assertGreater(t.cost_usd(), 0)
+
+    def test_refusal_returns_none(self):
+        from types import SimpleNamespace as NS
+        resp = NS(stop_reason="refusal", content=[], usage=NS(input_tokens=1, output_tokens=1,
+                                                              cache_read_input_tokens=0, cache_creation_input_tokens=0))
+        t, _ = self._tester(resp)
+        self.assertIsNone(t.decide(self._png(), "ctx")[0])

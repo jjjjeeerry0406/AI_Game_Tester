@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+cache/
+results/
+*.apk
+*.apks
+*.xapk
+.env
+.venv/
+venv/
+.claude/

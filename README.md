@@ -1,0 +1,180 @@
+# AI Game Tester：多開模擬器 × Claude 自動壓力測試 × 效能與 Bug 紀錄
+
+給**獨立遊戲工作室**的免費測試工具。在一台 Windows 電腦上同時開多台 MuMu 模擬器，
+每台模擬不同等級的手機（低階到旗艦、平板、訊號差），讓 **Claude 看畫面操控遊戲**：
+探索所有功能、反覆壓力測試，同時記錄 FPS、CPU、記憶體，自動抓閃退、ANR、凍結、記憶體洩漏，
+最後產生一份可以直接交給團隊的 HTML 報告。
+
+預設測試對象是 **Roblox**（填 Place ID 直接進到你的體驗），也可以測**你自己的 Android 遊戲**（填套件名稱）。
+
+> 模擬器的操控方式（MuMuManager 命令列、adb、把模擬器畫面嵌進控制台）沿用自
+> [air_jerry_pikmin](https://github.com/jjjjeeerry0406/air_jerry_pikmin)。
+
+![控制台：測試分頁](docs/images/console_test.png)
+
+## 功能
+
+| 功能 | 說明 |
+|---|---|
+| 多開管理 | 新增／複製／啟動／關閉／刪除 MuMu 實例；所有模擬器畫面嵌入同一個控制台 |
+| 手機規格模擬 | CPU 核心數、記憶體、解析度／DPI、GPU 等級、FPS 上限、品牌／型號（`ro.product.model`），另有網路狀況（4G／3G／訊號差）與背景 CPU 負載 |
+| Claude 操控測試 | Claude 看截圖決定操作：點擊、滑動、搖桿移動、連點、輸入文字、切背景、斷網、重開遊戲；追蹤功能覆蓋率，優先測還沒測過的功能 |
+| 隨機壓力測試 | 不需要 Claude 也能跑：大量隨機點擊、滑動、連點、搖桿、切背景、斷網 |
+| 效能紀錄 | 每秒取樣 FPS、畫格時間（P50／最大）、卡頓畫格、遊戲 CPU%、記憶體（PSS）、網路流量；摘要含平均 FPS、1% Low、P5 |
+| 自動抓 Bug | 閃退（Java／原生）、ANR、被低記憶體機制終止、行程意外結束、畫面凍結、全黑、操作沒反應、FPS 持續過低、CPU 持續過高、記憶體持續成長、遊戲錯誤訊息（例如 Roblox 的 Error Code） |
+| Claude 抓 Bug | 畫面上看得到的問題：UI 被切掉／重疊、貼圖錯誤、按鈕沒反應、數值不一致、無法關閉的選單等，附重現步驟 |
+| 報告 | 各規格比較表（通過／需注意／不通過）、FPS／CPU／記憶體曲線、Bug 清單（截圖、log、重現步驟） |
+| 安全機制 | 只操作「歸測試台管理」的模擬器，不會動到你平常在用的實例；Claude 被要求不購買、不改帳號設定、不騷擾其他玩家 |
+
+![報告範例（以系統設定 App 跑 1.5 分鐘隨機壓測示範）](docs/images/report.png)
+
+## 需求
+
+- Windows 10／11
+- [MuMu Player 12](https://www.mumuplayer.com/)（6.8 以上，Android 15）。找不到時設定環境變數 `MUMU_MANAGER` 指向 `MuMuManager.exe`
+- Python 3.9 以上
+- Claude 憑證（Claude 操控模式需要；純隨機壓測不需要），擇一：
+  - `ant auth login`（Claude Console 帳號以瀏覽器登入，不需要另外建金鑰）
+  - 或設定環境變數 `ANTHROPIC_API_KEY`
+
+```powershell
+pip install -r requirements.txt
+python console.py
+```
+
+## 快速開始
+
+1. **建立測試用模擬器**：「模擬器」分頁 →「新增實例」。測試台新增的實例會自動「納入管理」。
+   你原本就有的實例（例如自己在玩的）不會被動到，要用的話先選它按「納入管理」。
+2. **安裝遊戲**：選實例 →「安裝遊戲」。
+   - Roblox：會打開 Play 商店頁面，在模擬器裡登入 Google 後按安裝；接著打開 Roblox 登入**測試帳號**。
+   - 自己的遊戲：把 APK（可多個分割 APK）放到 `cache/apks/<套件名稱>/`，再按「安裝遊戲」。
+3. **多開**：一台裝好、登入後關機 → 選它按「複製實例」，複製出來的實例已裝好遊戲。
+   每台建議登入不同的測試帳號，以免同帳號互踢。
+4. **選規格**：「測試」分頁選要參與的實例 →「自動分配（低→高）」或逐台指定規格。
+5. **開始測試**：填 Place ID（Roblox）、選模式與時間 →「開始測試」。
+   測試前會依規格改設定並重開模擬器；測試中可以在左邊看到每台的畫面，「效能」分頁有即時曲線。
+6. **看結果**：「Bug」分頁可以篩選、看截圖與重現步驟；測試完成會詢問是否開啟報告。
+
+### 測試模式
+
+| 模式 | 說明 | 適合 |
+|---|---|---|
+| Claude 操控 | 每一步截圖 → Claude 決定 1～6 個操作 → 執行 | 功能探索、找 UI／邏輯 bug |
+| Claude＋隨機壓測（預設） | Claude 每一步之後接 8 秒隨機壓測 | 兼顧覆蓋率與壓力 |
+| 純隨機壓測 | 不呼叫 Claude | 長時間穩定性、記憶體洩漏、閃退；不花 API 費用 |
+
+「測試重點」欄位可以告訴 Claude 要特別測什麼，例如「重點測商店購買流程與背包整理，商店請只用遊戲內免費金幣」。
+
+### 花費
+
+每一步送一張縮小的截圖（長邊 1024 px）加上文字狀態，控制台與報告會顯示實際累計花費。
+長時間、多台測試可以把模型換成 `claude-sonnet-5-5` 或 `claude-haiku-5-5`、把思考深度調成 `low`，
+或用「純隨機壓測」。
+
+## 手機規格
+
+| id | 名稱 | 核心 | 記憶體 | 解析度 | GPU | FPS 上限 | 機型 | 網路／負載 |
+|---|---|---|---|---|---|---|---|---|
+| low | 低階手機 | 2 | 2 GB | 720×1600 | low | 30 | Galaxy A05 | 4G、背景負載 1 |
+| entry | 入門手機 | 4 | 3 GB | 720×1600 | low | 60 | Redmi 12C | 4G |
+| mid | 中階手機 | 4 | 4 GB | 1080×2400 | middle | 60 | Galaxy A55 | |
+| high | 高階手機 | 6 | 8 GB | 1080×2400 | high | 90 | Pixel 8 | |
+| flagship | 旗艦手機 | 8 | 12 GB | 1440×3120 | high | 120 | Galaxy S24 Ultra | |
+| tablet | 平板 | 6 | 6 GB | 1600×2560 | middle | 60 | Galaxy Tab S9 FE | |
+| weaknet | 中階＋訊號差 | 4 | 4 GB | 1080×2400 | middle | 60 | Galaxy A35 | 訊號差 |
+
+規格定義在 [ai_game_tester/profiles.py](ai_game_tester/profiles.py)，可以自行增加。
+
+**模擬的限制（請讀）**
+
+- 模擬器每顆核心的速度就是你電腦 CPU 的速度，無法真的變慢；低階規格靠「少核心＋背景負載」近似，
+  結果會比真實低階手機樂觀。GPU 也是你的顯卡，GPU 等級只影響遊戲偵測到的型號與畫質預設。
+- 網路模擬優先用 `tc netem`（延遲＋抖動＋掉包＋頻寬）。MuMu 6.8 的核心沒有 netem，
+  會自動改用 iptables：只能模擬**掉包與頻寬**，**不能模擬延遲**。
+- 規格模擬、網路模擬、精確的記憶體（PSS）需要 root，測試台會在**自己管理的實例**上開啟 root。
+- 嚴重問題（閃退、效能不通過）請以實機複驗。
+
+## 自動判定規則
+
+| 問題 | 判定方式 |
+|---|---|
+| 閃退 | logcat `FATAL EXCEPTION`（附完整堆疊）、`Fatal signal`（原生） |
+| ANR | logcat `ANR in <套件>` |
+| 記憶體不足被殺 | lowmemorykiller／lmkd 終止遊戲行程 |
+| 畫面凍結 | 遊戲曾連續輸出畫格，之後 8 秒以上沒有新畫格 |
+| 操作沒反應 | 連續 5 次操作後畫面完全沒變 |
+| 全黑 | 畫面全黑超過 12 秒 |
+| FPS 過低 | 有畫格輸出時，連續 15 秒平均低於 20 |
+| CPU 過高 | 遊戲 CPU 連續 20 秒超過 90%（全核心合計） |
+| 記憶體洩漏 | 比 60～120 秒的基準多 400 MB 以上 |
+| 遊戲錯誤 | 遊戲行程 log 出現錯誤字串（Roblox：Error Code、Disconnected、Kicked…） |
+
+門檻在 [ai_game_tester/config.py](ai_game_tester/config.py)。同一個問題只記一筆，並累計出現次數。
+
+## 測試結果
+
+```
+results/<測試時間>/
+  report.html                    # 報告
+  mumu-2_low/
+    summary.json                 # 效能摘要、覆蓋率、Claude 用量
+    metrics.csv                  # 每秒效能數據
+    bugs.json                    # 問題清單
+    bugs/BUG-001.png、.log       # 截圖、log 片段
+    steps/0001.jpg …             # Claude 每一步看到的畫面
+    agent_log.jsonl              # Claude 每一步的判斷與執行的操作
+    run.log
+```
+
+## 命令列（排程／CI）
+
+```powershell
+python run_test.py list                       # 列出實例與管理狀態
+python run_test.py profiles                   # 列出手機規格
+python run_test.py manage 2 3                 # 把 mumu-2、mumu-3 納入管理
+python run_test.py run 2:low 3:mid 4:flagship --target 1818 --minutes 30
+python run_test.py run 2 --game custom --package com.studio.mygame --mode monkey --minutes 120
+python run_test.py report results/20261213-153000   # 重新產生報告
+```
+
+## 測自己的遊戲：小建議
+
+- 在「測試重點」寫下遊戲的操作方式與想重點測的功能，Claude 探索會快很多。
+  也可以在 [ai_game_tester/games.py](ai_game_tester/games.py) 為你的遊戲加一個預設（`hints`、`error_patterns`、深層連結）。
+- 遊戲若有自己的錯誤 log（例如 `Debug.LogError`），把關鍵字加進 `error_patterns`，就會自動記成 bug。
+- 需要登入的遊戲，先在模擬器手動登入測試帳號再複製實例。
+
+## 注意事項
+
+- 請只測試你自己的遊戲，或你有權測試的 Roblox 體驗；建議在私人伺服器或自己的 Place 上測試，
+  不要在公開伺服器對其他玩家造成干擾。使用測試帳號，並遵守各平台的服務條款。
+- Claude 被要求不購買付費內容、不更改帳號設定、不登出、聊天只用中性測試文字，但仍請用沒有綁定付款方式的測試帳號。
+- 截圖會送到 Claude API 判讀；未公開的遊戲內容請確認符合你們的保密規範。
+
+## 專案結構
+
+| 檔案 | 用途 |
+|---|---|
+| `console.py` | 控制台（多開、規格、測試、Bug、即時效能、日誌） |
+| `run_test.py` | 命令列 |
+| `ai_game_tester/mumu.py` | MuMuManager 控制、管理名單 |
+| `ai_game_tester/device.py` | adb：截圖、觸控、App 控制 |
+| `ai_game_tester/profiles.py` | 手機規格、網路模擬、背景負載、斷網 |
+| `ai_game_tester/metrics.py` | 效能取樣（SurfaceFlinger 畫格時間、/proc） |
+| `ai_game_tester/monitor.py` | logcat 監看 |
+| `ai_game_tester/agent.py` | Claude 測試代理（截圖 → 結構化操作） |
+| `ai_game_tester/monkey.py`、`actions.py` | 隨機壓測、操作執行 |
+| `ai_game_tester/runner.py`、`session.py` | 單台測試流程、多台平行測試 |
+| `ai_game_tester/bugs.py`、`report.py` | Bug 紀錄、HTML 報告 |
+| `ai_game_tester/embed.py` | 把模擬器視窗嵌入控制台 |
+
+## 測試
+
+```powershell
+python -m unittest discover -s tests
+```
+
+## 授權
+
+MIT License，見 [LICENSE](LICENSE)。
