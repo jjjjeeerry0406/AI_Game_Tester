@@ -26,6 +26,7 @@ from . import config, monkey, profiles
 from .bugs import BugStore
 from .device import AdbError, Device
 from .games import Game
+from .knowledge import FEATURE_STEPS, VERIFY_STEPS, GameKnowledge
 from .metrics import Sample, Sampler, summarize
 from .monitor import LogMonitor
 
@@ -63,8 +64,12 @@ class Status:
 
 class TestRun(threading.Thread):
     def __init__(self, index: str, serial: str, game: Game, profile_id: str | None, opts: RunOptions,
-                 run_dir: Path, log=print):
+                 run_dir: Path, log=print, knowledge: GameKnowledge | None = None):
         super().__init__(daemon=True)
+        # 同一次工作階段的所有實例共用同一份知識庫（分工、重現驗證都靠它）
+        self.knowledge = knowledge or GameKnowledge(game.package, opts.target, game.name)
+        self.run_id = Path(run_dir).name
+        self.assignment: dict | None = None
         self.index, self.serial, self.game, self.opts = str(index), serial, game, opts
         self.profile = profiles.PROFILES.get(profile_id or "")
         self.name_ = f"mumu-{index}"
@@ -121,6 +126,12 @@ class TestRun(threading.Thread):
         self.status.bugs = len(self.bugs.bugs)
         if new:
             self.log(f"發現 {bug.id}［{bug.severity}/{bug.category}］{bug.title}")
+            # 重現步驟裡有 Claude 的操作才能交給別台照著重現（隨機點擊無法重現）
+            can_verify = any(s.startswith("[step") for s in bug.repro_steps)
+            try:
+                self.knowledge.record_bug(self.name_, bug, can_verify)
+            except Exception as e:   # noqa: BLE001 — 知識庫出錯不影響測試
+                self.log(f"知識庫記錄失敗：{e}")
         return bug
 
     # ---------- 遊戲啟動 ----------
@@ -297,6 +308,7 @@ class TestRun(threading.Thread):
                  f"{self.profile.name if self.profile else '預設'}）")
         if not self.dev.is_installed(pkg):
             raise RuntimeError(f"{pkg} 尚未安裝在 {self.name_}（先在控制台按「安裝遊戲」）")
+        self.knowledge.join(self.name_, self.profile.id if self.profile else None)
         self.dev.ensure_root()   # 有 root 才能讀精確的 PSS 記憶體
         if self.profile and o.apply_runtime_profile:
             profiles.apply_runtime(self.dev, self.profile, self.log)
@@ -387,24 +399,36 @@ class TestRun(threading.Thread):
             if png:
                 self._check_screen(png)
 
+    def _assignment_text(self) -> str:
+        a = self.assignment
+        if not a:
+            return "Your assignment: none. Explore freely; discover features and learn the controls."
+        if a["kind"] == "verify":
+            steps = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(a.get("repro_steps") or [])) or "  (no steps)"
+            return (f"Your assignment: VERIFY bug \"{a['name']}\" (found on {a.get('origin', '?')}). "
+                    f"Try to reproduce it on this device ({a['steps']}/{VERIFY_STEPS} steps used). "
+                    f"Original steps:\n{steps}")
+        how = f" How to reach it: {a['how_to_reach']}" if a.get("how_to_reach") else ""
+        return (f"Your assignment: test feature \"{a['name']}\" ({a['steps']}/{FEATURE_STEPS} steps used).{how}")
+
     def _context(self) -> str:
         s = self._metrics_snapshot()
-        cov = sorted(self.coverage.items(), key=lambda kv: kv[1]["count"])
         lines = [
             f"Step {self.status.step + 1}, elapsed {int(time.time() - self.t0)} s of "
-            f"{int(self.opts.duration_min * 60)} s. Game: {self.game.name}.",
+            f"{int(self.opts.duration_min * 60)} s. Game: {self.game.name}. You are instance {self.name_}.",
             f"Device profile: {self.profile.name + ' - ' + self.profile.summary() if self.profile else 'default'}.",
             f"Live metrics: FPS {s.get('fps', '?')}, frame p50 {s.get('frame_ms_p50', '?')} ms, "
             f"max {s.get('frame_ms_max', '?')} ms, game CPU {s.get('cpu_app', '?')}%, "
             f"memory {s.get('mem_mb', '?')} MB, restarts so far {self.status.restarts}.",
             "",
-            "Feature coverage so far (name: times tested):",
-            ", ".join(f"{k}: {v['count']}" for k, v in cov) or "(nothing yet: start exploring)",
+            self._assignment_text(),
+            "",
+            self.knowledge.prompt_context(self.name_),
             "",
             "Recent actions (oldest first):",
             *(list(self.history) or ["(none)"]),
             "",
-            "Known bugs (do not re-report):",
+            "Bugs found by this instance in this session:",
             *([f"- {b.title}" for b in self.bugs.list()] or ["(none)"]),
         ]
         if not self.disruptive_allowed():
@@ -420,6 +444,7 @@ class TestRun(threading.Thread):
             time.sleep(2)
             return
         self._check_screen(png)
+        self.assignment = self.knowledge.assignment(self.name_)
         decision, scale = self.agent.decide(png, self._context())
         self.status.cost = self.agent.cost_usd()
         if decision is None:
@@ -437,6 +462,15 @@ class TestRun(threading.Thread):
             if f and f.strip():
                 self.coverage.setdefault(f.strip(), {"count": 0, "first_step": step})
         self.status.coverage = {k: v["count"] for k, v in self.coverage.items()}
+        # 共用知識庫：覆蓋率、學到的東西、任務結果
+        kn = self.knowledge
+        kn.record_step(self.name_, feat, decision.get("features_seen", []))
+        if decision.get("learned"):
+            kn.learn(decision["learned"], self.name_)
+        result = decision.get("assignment_result", "in_progress")
+        if self.assignment and result != "in_progress":
+            kn.finish_assignment(self.name_, result)
+            self.log(f"任務「{self.assignment['name']}」結果：{result}")
 
         # 存一張小截圖給報告時間軸用
         try:
@@ -472,7 +506,8 @@ class TestRun(threading.Thread):
         self.history.append(f"[step {step}] {feat or '?'}: " + "; ".join(done))
         with open(self.dir / "agent_log.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"step": step, "t": round(time.time() - self.t0, 1), "decision": decision,
-                                "executed": done, "scale": scale}, ensure_ascii=False) + "\n")
+                                "assignment": self.assignment, "executed": done, "scale": scale},
+                               ensure_ascii=False) + "\n")
         time.sleep(0.8)   # 讓畫面反應後再截下一張
 
     def _finish(self):
@@ -488,12 +523,24 @@ class TestRun(threading.Thread):
                 pass
         if self._csv:
             self._csv[0].close()
+        metrics = summarize(self.samples, self.sampler.frame_times if self.sampler else None)
+        regression = {}
+        try:   # 和上次同遊戲、同規格的測試比較
+            if metrics.get("samples"):
+                regression = self.knowledge.add_run(self.name_, self.run_id,
+                                                    self.profile.id if self.profile else None,
+                                                    metrics, len(self.bugs.bugs))
+            self.knowledge.leave(self.name_)
+        except Exception as e:   # noqa: BLE001
+            self.log(f"知識庫更新失敗：{e}")
+        if regression.get("regressed"):
+            self.log("和上次相比變差：" + "、".join(regression["regressed"]))
         summary = {
             "instance": self.name_, "serial": self.serial, "game": self.game.name, "package": self.game.package,
             "target": self.opts.target, "mode": self.opts.mode, "profile": self.profile.to_dict() if self.profile else None,
             "started": self.t0, "ended": time.time(), "duration_s": round(time.time() - self.t0),
             "steps": self.status.step, "actions": self.status.actions, "restarts": self.status.restarts,
-            "metrics": summarize(self.samples, self.sampler.frame_times if self.sampler else None),
+            "metrics": metrics, "regression": regression,
             "bugs": len(self.bugs.bugs), "coverage": self.coverage,
             "claude": dict(self.agent.usage, model=self.agent.model, cost_usd=round(self.agent.cost_usd(), 3))
             if self.agent else None,

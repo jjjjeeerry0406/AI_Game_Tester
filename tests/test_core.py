@@ -220,6 +220,92 @@ class TestDisruptionGrace(unittest.TestCase):
         self.assertEqual([b.category for b in r.bugs.bugs.values()], ["freeze"])
 
 
+class TestKnowledge(unittest.TestCase):
+    def _kn(self, folder=None):
+        from ai_game_tester.knowledge import GameKnowledge
+        kn = GameKnowledge("com.x.game", "123", "X", folder=folder or Path(tempfile.mkdtemp()))
+        kn.join("mumu-2", "low")
+        kn.join("mumu-3", "flagship")
+        return kn
+
+    def _bug(self, title, steps=("[step 3] shop: tap(1,2)",), cat="ui"):
+        return bugs.Bug("BUG-001", 0, 0, "mumu-2", "低階", "major", cat, title, "d", list(steps))
+
+    def test_learn_and_persist(self):
+        folder = Path(tempfile.mkdtemp())
+        kn = self._kn(folder)
+        kn.learn([{"kind": "control", "name": "Joystick", "text": "drag bottom-left"},
+                  {"kind": "feature_path", "name": "Shop", "text": "cart icon top-right"},
+                  {"kind": "bogus", "name": "x", "text": "y"}])
+        kn.learn([{"kind": "control", "name": "joystick", "text": "drag from (90,620)"}])   # 同名取代
+        kn.save()
+        kn2 = self._kn(folder)
+        self.assertEqual([n["text"] for n in kn2.data["notes"]["control"]], ["drag from (90,620)"])
+        self.assertEqual(kn2.data["features"]["Shop"]["how_to_reach"], "cart icon top-right")
+        self.assertIn("drag from (90,620)", kn2.prompt_context("mumu-2"))
+        self.assertIn("操作方式", (folder / "knowledge.md").read_text(encoding="utf-8"))
+
+    def test_instances_split_features(self):
+        kn = self._kn()
+        kn.record_step("mumu-2", "", ["Shop", "Inventory"])
+        a2, a3 = kn.assignment("mumu-2"), kn.assignment("mumu-3")
+        self.assertEqual({a2["name"], a3["name"]}, {"Shop", "Inventory"})   # 不重複
+        self.assertIn("mumu-3", kn.prompt_context("mumu-2"))                  # 知道別台在做什麼
+        kn.finish_assignment("mumu-2", "done")
+        kn.record_step("mumu-2", a2["name"], [])
+        self.assertEqual(kn.assignment("mumu-2")["kind"], "feature")
+
+    def test_assignment_expires_after_steps(self):
+        from ai_game_tester.knowledge import FEATURE_STEPS
+        kn = self._kn()
+        kn.record_step("mumu-2", "", ["A", "B"])
+        first = kn.assignment("mumu-2")["name"]
+        for _ in range(FEATURE_STEPS):
+            kn.record_step("mumu-2", first, [])
+        self.assertNotEqual(kn.assignment("mumu-2")["name"], first)
+
+    def test_cross_profile_verification(self):
+        from ai_game_tester.bugs import signature
+        kn = self._kn()
+        b = self._bug("商店關閉按鈕沒反應")
+        self.assertTrue(kn.record_bug("mumu-2", b, can_verify=True))
+        self.assertEqual(kn.scope(signature("ui", b.title)), "single")
+        a = kn.assignment("mumu-3")                    # 另一個規格優先接重現任務
+        self.assertEqual(a["kind"], "verify")
+        self.assertEqual(a["repro_steps"], b.repro_steps)
+        self.assertIsNone(next((x for x in [kn.assignment("mumu-2")] if x and x["kind"] == "verify"), None))
+        kn.finish_assignment("mumu-3", "not_reproduced")
+        self.assertEqual(kn.scope(signature("ui", b.title)), "unreproduced")
+
+    def test_scope_all_when_reproduced(self):
+        from ai_game_tester.bugs import signature
+        kn = self._kn()
+        b = self._bug("背包數量不更新")
+        kn.record_bug("mumu-2", b, can_verify=True)
+        kn.assignment("mumu-3")
+        kn.record_bug("mumu-3", b, can_verify=True)    # 重現中的那台自己也偵測到 → 算重現
+        self.assertEqual(kn.scope(signature("ui", b.title)), "all")
+        self.assertIsNone(kn.claims.get("mumu-3"))
+
+    def test_scope_spec(self):
+        from ai_game_tester.bugs import signature
+        kn = self._kn()
+        kn.join("mumu-4", "mid")
+        b = self._bug("FPS 持續低於 20", steps=(), cat="performance")
+        kn.record_bug("mumu-2", b, can_verify=False)
+        kn.record_bug("mumu-4", b, can_verify=False)
+        self.assertEqual(kn.verify_queue, [])          # 隨機操作的問題不排重現
+        self.assertEqual(kn.scope(signature("performance", b.title)), "spec")   # flagship 沒有
+
+    def test_regression(self):
+        kn = self._kn()
+        self.assertEqual(kn.add_run("mumu-2", "r1", "low", {"fps_avg": 30, "mem_peak_mb": 1000}, 1), {})
+        reg = kn.add_run("mumu-2", "r2", "low", {"fps_avg": 24, "mem_peak_mb": 1050}, 1)
+        self.assertEqual(reg["previous"], "r1")
+        self.assertEqual(reg["regressed"], ["平均 FPS"])      # FPS -20% 退步；記憶體 +5% 不算
+        self.assertEqual(kn.add_run("mumu-3", "r2", "flagship", {"fps_avg": 60}, 0), {})   # 不同規格不比
+
+
 class TestAgent(unittest.TestCase):
     def test_prepare_image_scale(self):
         im = Image.new("RGB", (900, 1600), "white")

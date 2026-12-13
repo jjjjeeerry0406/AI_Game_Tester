@@ -8,6 +8,7 @@ from pathlib import Path
 from . import config, mumu, profiles, report
 from .device import Device
 from .games import Game
+from .knowledge import GameKnowledge
 from .runner import RunOptions, TestRun
 
 
@@ -53,6 +54,7 @@ class Session(threading.Thread):
         self.dir.mkdir(parents=True, exist_ok=True)
         self.runs: list[TestRun] = []
         self.report_path: Path | None = None
+        self.knowledge: GameKnowledge | None = None
         self.stop_event = threading.Event()
         self.state = "準備中"
 
@@ -93,18 +95,23 @@ class Session(threading.Thread):
             if self.stop_event.is_set() or not prep:
                 self.state = "已取消" if self.stop_event.is_set() else "沒有可測試的實例"
                 return
-            # 2) 平行測試
+            # 2) 平行測試：所有實例共用同一份遊戲知識庫（學習、分工、跨規格重現）
             self.state = "測試中"
+            self.knowledge = GameKnowledge(self.game.package, self.opts.target, self.game.name)
+            for idx, pid, _ in prep:   # 先全部加入，第一台發現的問題才知道有別的規格可以驗證
+                self.knowledge.join(f"mumu-{idx}", pid)
             for idx, pid, serial in sorted(prep):
-                r = TestRun(idx, serial, self.game, pid, self.opts, self.dir, log=self.log)
+                r = TestRun(idx, serial, self.game, pid, self.opts, self.dir, log=self.log,
+                            knowledge=self.knowledge)
                 self.runs.append(r)
                 r.start()
                 time.sleep(1)
             for r in self.runs:
                 r.join()
-            # 3) 報告
+            # 3) 報告（附上知識庫裡的問題影響範圍判斷）
             self.state = "產生報告"
-            self.report_path = report.build(self.dir)
+            self.knowledge.save()
+            self.report_path = report.build(self.dir, self.knowledge)
             self.log(f"報告：{self.report_path}")
             self.state = "已完成"
         except Exception as e:   # noqa: BLE001

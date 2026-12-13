@@ -19,6 +19,7 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from ai_game_tester import bugs as bugmod
 from ai_game_tester import config, embed, games, mumu, profiles, report
+from ai_game_tester.knowledge import GameKnowledge
 from ai_game_tester.runner import RunOptions
 from ai_game_tester.session import Session, install_game, save_apks
 
@@ -337,6 +338,7 @@ class Console(tk.Tk):
         self.start_btn.pack(side="left")
         ttk.Button(b, text="■ 停止", command=self.stop_test).pack(side="left", padx=4)
         ttk.Button(b, text="開啟最新報告", command=self.open_latest_report).pack(side="left")
+        ttk.Button(b, text="遊戲知識庫", command=self.open_knowledge).pack(side="left", padx=4)
 
         cols = ("state", "step", "fps", "cpu", "mem", "bugs", "restarts", "cost")
         self.stree = ttk.Treeview(f, columns=cols, height=4)
@@ -434,6 +436,16 @@ class Console(tk.Tk):
                 return
             reps = [report.build(dirs[-1])]
         webbrowser.open(reps[-1].as_uri())
+
+    def open_knowledge(self):
+        """打開目前遊戲（＋目標）的知識庫：AI 學到的操作、功能覆蓋率、跨規格問題判斷。"""
+        g = self.game()
+        kn = GameKnowledge(g.package, self.target_var.get().strip(), g.name)
+        md = kn.folder / "knowledge.md"
+        if not md.exists():
+            messagebox.showinfo("遊戲知識庫", f"{g.name} 還沒有知識庫。\n用 ai 或 hybrid 模式測試後，AI 會自動建立。")
+            return
+        os.startfile(md)
 
     # ================= Bug 分頁 =================
 

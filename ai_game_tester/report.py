@@ -11,7 +11,8 @@ import json
 import time
 from pathlib import Path
 
-from .bugs import CATEGORY_ZH, SEVERITY_ZH, SEVERITIES
+from .bugs import CATEGORY_ZH, SEVERITY_ZH, SEVERITIES, signature
+from .knowledge import SCOPE_ZH, GameKnowledge
 
 # 參考色盤（已驗證色盲友善）的前 8 個分類色：淺色 / 深色
 SERIES_LIGHT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
@@ -64,9 +65,43 @@ def _chart(insts: list[dict], key: str, title: str, unit: str) -> str:
             f'<div class="tip" hidden></div></figure>')
 
 
-def build(run_dir: Path) -> Path:
+def _regression_cell(reg: dict) -> str:
+    """和上次同規格測試的比較：變差的指標標示出來，沒有變差就寫持平。"""
+    if not reg or not reg.get("changes"):
+        return "<span class='sub'>第一次測試</span>"
+    bad = [c for c in reg["changes"] if c["regressed"]]
+    if not bad:
+        return "<span class='status good'>✔ 沒有變差</span>"
+    items = "<br>".join(f"{html.escape(c['label'])} {c['before']} → {c['after']}（{c['change']:+g}%）" for c in bad)
+    return f"<span class='status warning'>▲ 變差</span><div class='sub'>{items}</div>"
+
+
+def _knowledge_section(kn: GameKnowledge | None) -> str:
+    """AI 學到的東西與功能覆蓋率（跨測試累積）。"""
+    if kn is None or not (kn.data["features"] or any(kn.data["notes"].values())):
+        return ""
+    e = html.escape
+    feats = sorted(kn.data["features"].items(), key=lambda kv: -kv[1]["total"])
+    tested = sum(1 for _, f in feats if f["total"])
+    rows = "".join(
+        f"<tr><td>{e(n)}</td><td class='num'>{f['total']}</td>"
+        f"<td>{e('、'.join(f'{p} {c}' for p, c in f['tested'].items()) or '尚未測試')}</td>"
+        f"<td class='sub'>{e(f.get('how_to_reach', ''))}</td></tr>" for n, f in feats[:60])
+    notes = sum(len(v) for v in kn.data["notes"].values())
+    md = (kn.folder / "knowledge.md").resolve()
+    return (f"<h2>遊戲知識庫與功能覆蓋率</h2><div class='card'>"
+            f"<div class='sub'>AI 已學到 {notes} 條操作／畫面／功能入口筆記；已知功能 {len(feats)} 個，"
+            f"其中 {tested} 個測試過。累積多次測試，完整內容見 <a href='{e(md.as_uri())}'>knowledge.md</a>。</div>"
+            f"<table><thead><tr><th>功能</th><th class='num'>測試步數</th><th>各規格</th><th>怎麼進去</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>")
+
+
+def build(run_dir: Path, knowledge: GameKnowledge | None = None) -> Path:
     run_dir = Path(run_dir)
     insts = [x for x in (_load_instance(d) for d in sorted(run_dir.iterdir()) if d.is_dir()) if x]
+    if knowledge is None and insts:   # 單獨重新產生報告時，從快取讀知識庫
+        s0 = insts[0]["summary"]
+        knowledge = GameKnowledge(s0.get("package", ""), s0.get("target", ""), s0.get("game", ""))
     e = html.escape
     rows, cards, legend = [], [], []
     chart_data = []
@@ -85,7 +120,8 @@ def build(run_dir: Path) -> Path:
             f"<td class='num'>{m.get('cpu_app_avg', '–')}</td><td class='num'>{m.get('mem_peak_mb', '–')}</td>"
             f"<td class='num'>{s.get('restarts', 0)}</td>"
             f"<td class='num'>{sev['critical']} / {sev['major']} / {sev['minor'] + sev['info']}</td>"
-            f"<td><span class='status {status}'>{icon} {vtext}</span></td></tr>")
+            f"<td><span class='status {status}'>{icon} {vtext}</span></td>"
+            f"<td>{_regression_cell(s.get('regression') or {})}</td></tr>")
         chart_data.append({"label": label, "slot": i % 8 + 1, "points": inst["series"]})
         rel = inst["dir"].name
         for b in sorted(bugs, key=lambda b: (SEVERITIES.index(b["severity"]), b["id"])):
@@ -93,13 +129,17 @@ def build(run_dir: Path) -> Path:
                    if b.get("screenshot") else "")
             steps = "".join(f"<li>{e(x)}</li>" for x in b.get("repro_steps", []))
             logl = f" · <a href='{e(rel + '/' + b['log_file'])}'>log</a>" if b.get("log_file") else ""
+            scope = ""
+            if knowledge is not None and signature(b["category"], b["title"]) in knowledge.data["bugs"]:
+                sc = knowledge.scope(signature(b["category"], b["title"]))
+                scope = f"<div class='scope scope-{sc}'>影響範圍：{e(SCOPE_ZH[sc])}</div>"
             cards.append(
                 f"<article class='bug sev-{b['severity']}'>{img}<div>"
                 f"<h3><span class='badge {b['severity']}'>{SEVERITY_ZH.get(b['severity'], b['severity'])}</span> "
                 f"{e(b['title'])}</h3>"
                 f"<div class='meta'>{e(b['id'])} · {CATEGORY_ZH.get(b['category'], b['category'])} · {e(label)} · "
                 f"出現 {b.get('occurrences', 1)} 次 · {'Claude 判斷' if b.get('source') == 'ai' else '自動偵測'}{logl}</div>"
-                f"<p>{e(b['description'])}</p>{'<ol>' + steps + '</ol>' if steps else ''}</div></article>")
+                f"{scope}<p>{e(b['description'])}</p>{'<ol>' + steps + '</ol>' if steps else ''}</div></article>")
     if len(insts) >= 2:
         legend = [f"<span><span class='sw' style='--c:var(--series-{c['slot']})'></span>{e(c['label'])}</span>"
                   for c in chart_data]
@@ -136,6 +176,8 @@ th{{color:var(--text-secondary);font-weight:600;font-size:12.5px}} td.num,th.num
 .badge{{font-size:12px;padding:1px 7px;border-radius:4px;border:1px solid currentColor;margin-right:4px}}
 .badge.critical{{color:var(--critical)}} .badge.major{{color:var(--warning)}} .badge.minor,.badge.info{{color:var(--text-secondary)}}
 a{{color:var(--series-1)}} .note{{font-size:13px;color:var(--text-secondary);margin-top:8px}}
+.scope{{font-size:13px;font-weight:600;margin-top:6px}} .scope-all{{color:var(--critical)}} .scope-spec{{color:var(--warning)}}
+.scope-single,.scope-unreproduced{{color:var(--text-secondary)}}
 @media (max-width:600px){{.bug{{grid-template-columns:1fr}}}}
 </style></head>
 <body><div class="viz-root">
@@ -148,8 +190,8 @@ a{{color:var(--series-1)}} .note{{font-size:13px;color:var(--text-secondary);mar
 <div class="card"><table>
 <thead><tr><th>模擬器 · 規格</th><th class="num">平均 FPS</th><th class="num">1% Low</th><th class="num">P5 FPS</th>
 <th class="num">卡頓畫格</th><th class="num">CPU %</th><th class="num">記憶體峰值 MB</th><th class="num">重開次數</th>
-<th class="num">問題 嚴重/重大/其他</th><th>結果</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan=10>沒有資料</td></tr>'}</tbody></table>
+<th class="num">問題 嚴重/重大/其他</th><th>結果</th><th>和上次同規格比較</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan=11>沒有資料</td></tr>'}</tbody></table>
 <div class="note">CPU % 以模擬器全部核心合計為 100%。1% Low ＝ 最慢 1% 畫格換算的 FPS。模擬器的單核速度等於主機 CPU，
 低階規格的結果偏樂觀，請以實機複驗嚴重問題。</div></div>
 
@@ -159,6 +201,7 @@ a{{color:var(--series-1)}} .note{{font-size:13px;color:var(--text-secondary);mar
 
 <h2>問題清單（{sum(len(x['bugs']) for x in insts)}）</h2>
 {''.join(cards) or '<div class="card">沒有發現問題。</div>'}
+{_knowledge_section(knowledge)}
 </div>
 <script>
 const DATA = {json.dumps(chart_data, ensure_ascii=False)};

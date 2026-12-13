@@ -42,6 +42,9 @@ def _signature(category: str, title: str) -> str:
     return f"{category}:{t[:80]}"
 
 
+signature = _signature   # 知識庫用同一套簽章跨測試、跨規格比對同一個問題
+
+
 class BugStore:
     def __init__(self, folder: Path, instance: str, profile: str):
         self.folder = Path(folder)

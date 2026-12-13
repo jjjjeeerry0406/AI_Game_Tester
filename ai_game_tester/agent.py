@@ -14,10 +14,12 @@ from PIL import Image
 
 from .config import DEFAULT_EFFORT, DEFAULT_MODEL, SCREENSHOT_LONG_SIDE
 from .games import Game
+from .knowledge import NOTE_KINDS
 
 ACTION_TYPES = ["tap", "double_tap", "long_press", "swipe", "hold_move", "rapid_tap", "text", "back",
                 "home", "wait", "relaunch", "background_resume", "network_drop"]
 STATES = ["loading", "menu", "in_game", "dialog", "error", "frozen", "black", "outside_game", "other"]
+ASSIGNMENT_RESULTS = ["in_progress", "done", "unreachable", "reproduced", "not_reproduced"]
 
 SCHEMA = {
     "type": "object",
@@ -60,8 +62,25 @@ SCHEMA = {
         },
         "features_seen": {"type": "array", "items": {"type": "string"},
                           "description": "Features/buttons/menus visible now that are not yet in the coverage list."},
+        "learned": {
+            "type": "array",
+            "description": "New or corrected knowledge worth keeping for future sessions (often empty).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": NOTE_KINDS},
+                    "name": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["kind", "name", "text"],
+                "additionalProperties": False,
+            },
+        },
+        "assignment_result": {"type": "string", "enum": ASSIGNMENT_RESULTS,
+                              "description": "Status of your current assignment after this step."},
     },
-    "required": ["screen", "state", "feature", "plan", "actions", "bugs", "features_seen"],
+    "required": ["screen", "state", "feature", "plan", "actions", "bugs", "features_seen", "learned",
+                 "assignment_result"],
     "additionalProperties": False,
 }
 
@@ -80,6 +99,28 @@ drag outside bounds, enter long or odd text into text fields, go to background a
 (background_resume), drop the network for a few seconds (network_drop) while something is loading or \
 saving, and relaunch the game (relaunch) mid-action to test recovery and save data.
 3. Report bugs precisely.
+
+# Learning the game
+You are not starting from zero: the context includes a knowledge base written by you and other tester \
+instances in earlier steps and sessions (controls, screens, how to reach each feature, tips). Trust it, \
+but correct it when the game shows otherwise. Whenever you work out something reusable, add it to \
+"learned" so the next session plays better:
+- control: how an input works (e.g. "joystick": "drag from (90,620) in the bottom-left; jump is bottom-right").
+- screen: what a screen is and how to leave it (e.g. "shop": "opened by the cart icon top-right; X closes it").
+- feature_path: the exact route to a feature (the name must match the feature name you use in "feature").
+- tip: anything that saves time or avoids traps (e.g. "tutorial must be finished before the map unlocks").
+Use short stable names; re-using a name replaces the old note. Leave "learned" empty when nothing new.
+
+# Assignments (several emulators test this game at the same time)
+The context gives you an assignment so the instances split the work:
+- feature: test this feature (normal use first, then stress it). Set assignment_result to "done" when it \
+is well covered, "unreachable" if you cannot find or open it, otherwise "in_progress".
+- verify: another instance with a different device profile found a bug. Follow its reproduction steps on \
+this device and set assignment_result to "reproduced" (also report the bug with the exact same title) or \
+"not_reproduced" once you have tried properly. This tells the developer whether the bug happens on every \
+phone or only on some.
+If you have no assignment, explore freely and prefer features with the lowest coverage. Always use \
+"in_progress" while still working on it.
 
 # What counts as a bug (report it in "bugs")
 - Crashes, error dialogs, disconnects, endless loading, soft-locks (no way to continue), unresponsive buttons.
@@ -226,4 +267,7 @@ class ClaudeTester:
         if not isinstance(data, dict) or not isinstance(data.get("actions"), list):
             return None, scale
         data["actions"] = [x for x in data["actions"] if isinstance(x, dict) and x.get("type") in ACTION_TYPES][:6]
+        data["learned"] = [x for x in data.get("learned") or [] if isinstance(x, dict)][:10]
+        if data.get("assignment_result") not in ASSIGNMENT_RESULTS:
+            data["assignment_result"] = "in_progress"
         return data, scale
