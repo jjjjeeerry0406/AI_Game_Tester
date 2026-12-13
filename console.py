@@ -233,7 +233,9 @@ class Console(tk.Tk):
 
     def delete_sel(self):
         sel = self._need_sel()
-        if sel and messagebox.askyesno("刪除", f"確定刪除 {', '.join('mumu-' + i for i in sel)}？資料無法復原。"):
+        names = "、".join(f"mumu-{i}（{self.instances[i]['name']}）" for i in sel)
+        if sel and messagebox.askyesno("刪除測試模擬器", f"確定刪除 {names}？\n模擬器與裡面的資料（含登入的測試帳號）都無法復原。",
+                                       icon="warning", default="no"):
             for i in sel:
                 self.bg(f"刪除 mumu-{i}", mumu.delete, i)
 
@@ -597,7 +599,11 @@ class Console(tk.Tk):
             if want.get(idx) != slot["hwnd"] or not embed.is_window(slot["hwnd"]):
                 self._drop(idx, release=embed.is_window(slot["hwnd"]))
                 changed = True
+        taken = []
         for idx, hwnd in sorted(want.items(), key=lambda kv: int(kv[0])):
+            if idx not in self.slots and embed.has_foreign_parent(hwnd):
+                taken.append(f"mumu-{idx}")   # 已被別的程式（例如另一個控制器）嵌入：不搶，避免兩邊互搶閃爍
+                continue
             if idx not in self.slots:
                 frame = tk.Frame(self.area, bg="#202020")
                 tk.Label(frame, text=f"mumu-{idx}", fg="white", bg="#3a3a3a").pack(fill="x")
@@ -614,7 +620,10 @@ class Console(tk.Tk):
                 changed = True
         if changed:
             self._layout()
-        self.screen_hint.set("" if self.slots else "沒有執行中的測試台實例（在「模擬器」分頁按「新增實例」或「啟動」）")
+        if taken:
+            self.screen_hint.set(f"{'、'.join(taken)} 的畫面已被其他程式嵌入（例如皮克敏控制器），請在那邊取消嵌入")
+        else:
+            self.screen_hint.set("" if self.slots else "沒有執行中的測試台實例（在「模擬器」分頁按「新增實例」或「啟動」）")
 
     def _drop(self, idx, release):
         slot = self.slots.pop(idx)

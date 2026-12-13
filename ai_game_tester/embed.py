@@ -54,6 +54,11 @@ def is_window(hwnd: int) -> bool:
     return bool(hwnd) and bool(user32.IsWindow(hwnd))
 
 
+def has_foreign_parent(hwnd: int) -> bool:
+    """視窗是否已被嵌入到別的視窗裡（MuMu 原生視窗是最上層，沒有父視窗）。"""
+    return is_window(hwnd) and bool(user32.GetParent(hwnd))
+
+
 def embed(hwnd: int, parent: int) -> Embedded:
     """把 hwnd 放進 parent（tk Frame 的 winfo_id()）。失敗丟 OSError。"""
     if not is_window(hwnd):

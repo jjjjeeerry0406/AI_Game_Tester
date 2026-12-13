@@ -285,7 +285,7 @@ def _registered() -> dict[str, dict]:
 def _register(index: str) -> None:
     with _state_lock:
         st = _load_state()
-        st["managed"].setdefault(str(index), {"profile": None})
+        st["managed"][str(index)] = {"profile": None}   # 新實例：不沿用同編號舊實例的紀錄
         _save_state(st)
 
 
