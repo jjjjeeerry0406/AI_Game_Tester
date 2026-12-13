@@ -16,7 +16,7 @@
 
 | 功能 | 說明 |
 |---|---|
-| 多開管理 | 新增／複製／啟動／關閉／刪除 MuMu 實例；所有模擬器畫面嵌入同一個控制台 |
+| 多開管理 | 新增／複製／啟動／關閉／刪除測試用的 MuMu 實例；所有模擬器畫面嵌入同一個控制台 |
 | 手機規格模擬 | CPU 核心數、記憶體、解析度／DPI、GPU 等級、FPS 上限、品牌／型號（`ro.product.model`），另有網路狀況（4G／3G／訊號差）與背景 CPU 負載 |
 | Claude 操控測試 | Claude 看截圖決定操作：點擊、滑動、搖桿移動、連點、輸入文字、切背景、斷網、重開遊戲；追蹤功能覆蓋率，優先測還沒測過的功能 |
 | 隨機壓力測試 | 不需要 Claude 也能跑：大量隨機點擊、滑動、連點、搖桿、切背景、斷網 |
@@ -24,7 +24,8 @@
 | 自動抓 Bug | 閃退（Java／原生）、ANR、被低記憶體機制終止、行程意外結束、畫面凍結、全黑、操作沒反應、FPS 持續過低、CPU 持續過高、記憶體持續成長、遊戲錯誤訊息（例如 Roblox 的 Error Code） |
 | Claude 抓 Bug | 畫面上看得到的問題：UI 被切掉／重疊、貼圖錯誤、按鈕沒反應、數值不一致、無法關閉的選單等，附重現步驟 |
 | 報告 | 各規格比較表（通過／需注意／不通過）、FPS／CPU／記憶體曲線、Bug 清單（截圖、log、重現步驟） |
-| 安全機制 | 只操作「歸測試台管理」的模擬器，不會動到你平常在用的實例；Claude 被要求不購買、不改帳號設定、不騷擾其他玩家 |
+| 完全隔離 | 測試台只看得到、只會操作自己建立的實例（名稱 `AGT-` 開頭）。同一套 MuMu 上你平常玩遊戲的實例不會被列出、連線、改設定或重開 |
+| 安全機制 | Claude 被要求不購買、不改帳號設定、不騷擾其他玩家 |
 
 ![報告範例（以系統設定 App 跑 1.5 分鐘隨機壓測示範）](docs/images/report.png)
 
@@ -44,8 +45,8 @@ python console.py
 
 ## 快速開始
 
-1. **建立測試用模擬器**：「模擬器」分頁 →「新增實例」。測試台新增的實例會自動「納入管理」。
-   你原本就有的實例（例如自己在玩的）不會被動到，要用的話先選它按「納入管理」。
+1. **建立測試用模擬器**：「模擬器」分頁 →「新增實例」，會建立一台名為 `AGT-Test-N` 的新實例。
+   測試一律在這些新實例上進行；你原本就有的 MuMu 實例不會出現在清單裡，也不會被動到。
 2. **安裝遊戲**：選實例 →「安裝遊戲」。
    - Roblox：會打開 Play 商店頁面，在模擬器裡登入 Google 後按安裝；接著打開 Roblox 登入**測試帳號**。
    - 自己的遊戲：把 APK（可多個分割 APK）放到 `cache/apks/<套件名稱>/`，再按「安裝遊戲」。
@@ -92,7 +93,7 @@ python console.py
   結果會比真實低階手機樂觀。GPU 也是你的顯卡，GPU 等級只影響遊戲偵測到的型號與畫質預設。
 - 網路模擬優先用 `tc netem`（延遲＋抖動＋掉包＋頻寬）。MuMu 6.8 的核心沒有 netem，
   會自動改用 iptables：只能模擬**掉包與頻寬**，**不能模擬延遲**。
-- 規格模擬、網路模擬、精確的記憶體（PSS）需要 root，測試台會在**自己管理的實例**上開啟 root。
+- 規格模擬、網路模擬、精確的記憶體（PSS）需要 root，測試台會在**自己建立的實例**上開啟 root。
 - 嚴重問題（閃退、效能不通過）請以實機複驗。
 
 ## 自動判定規則
@@ -130,9 +131,9 @@ results/<測試時間>/
 ## 命令列（排程／CI）
 
 ```powershell
-python run_test.py list                       # 列出實例與管理狀態
+python run_test.py create                     # 新增一台測試用實例（AGT-Test-N）
+python run_test.py list                       # 列出測試台的實例
 python run_test.py profiles                   # 列出手機規格
-python run_test.py manage 2 3                 # 把 mumu-2、mumu-3 納入管理
 python run_test.py run 2:low 3:mid 4:flagship --target 1818 --minutes 30
 python run_test.py run 2 --game custom --package com.studio.mygame --mode monkey --minutes 120
 python run_test.py report results/20261213-153000   # 重新產生報告
@@ -158,7 +159,7 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 |---|---|
 | `console.py` | 控制台（多開、規格、測試、Bug、即時效能、日誌） |
 | `run_test.py` | 命令列 |
-| `ai_game_tester/mumu.py` | MuMuManager 控制、管理名單 |
+| `ai_game_tester/mumu.py` | MuMuManager 控制；只允許操作測試台自己的實例 |
 | `ai_game_tester/device.py` | adb：截圖、觸控、App 控制 |
 | `ai_game_tester/profiles.py` | 手機規格、網路模擬、背景負載、斷網 |
 | `ai_game_tester/metrics.py` | 效能取樣（SurfaceFlinger 畫格時間、/proc） |

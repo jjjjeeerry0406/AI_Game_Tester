@@ -73,7 +73,7 @@ class Session(threading.Thread):
 
             def prepare(idx, pid):
                 try:
-                    mumu.require_managed(idx)
+                    mumu.require_own(idx)
                     cur = mumu.managed().get(str(idx), {}).get("profile")
                     serial = None
                     if pid and self.apply_hardware and cur != pid:

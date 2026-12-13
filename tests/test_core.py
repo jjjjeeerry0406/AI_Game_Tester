@@ -255,3 +255,45 @@ class TestAgentDecide(unittest.TestCase):
                                                               cache_read_input_tokens=0, cache_creation_input_tokens=0))
         t, _ = self._tester(resp)
         self.assertIsNone(t.decide(self._png(), "ctx")[0])
+
+
+class TestIsolation(unittest.TestCase):
+    """測試台只能操作自己建立的實例（名單＋AGT- 名稱都要符合）。全部用假資料，不會碰到真的模擬器。"""
+
+    def setUp(self):
+        from unittest import mock
+        from ai_game_tester import mumu
+        self.mumu = mumu
+        insts = {"0": {"name": "Android Device", "adb_port": 16384, "is_android_started": True},
+                 "1": {"name": "AGT-Fake", "adb_port": 16416, "is_android_started": True},   # 名稱像但不在名單
+                 "2": {"name": "AGT-Test-1", "adb_port": 16448, "is_android_started": True},
+                 "3": {"name": "Renamed", "adb_port": 16480, "is_android_started": True}}  # 在名單但被改名
+        self.connected = []
+        self.patches = [mock.patch.object(mumu, "instances", return_value=insts),
+                        mock.patch.object(mumu, "_registered", return_value={"2": {"profile": "low"}, "3": {}}),
+                        mock.patch.object(mumu, "available", return_value=True),
+                        mock.patch.object(mumu, "connect", side_effect=lambda s: self.connected.append(s)),
+                        mock.patch.object(mumu, "_run", side_effect=AssertionError("不該呼叫 MuMuManager"))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_only_own_listed(self):
+        self.assertEqual(list(self.mumu.own_instances()), ["2"])
+        self.assertEqual(self.mumu.running(), {"2": "127.0.0.1:16448"})
+        self.assertEqual(self.connected, ["127.0.0.1:16448"])     # 不會 adb 連到別的實例
+
+    def test_cannot_touch_others(self):
+        for idx in ("0", "1", "3"):
+            for fn, args in ((self.mumu.launch, ()), (self.mumu.shutdown, ()), (self.mumu.delete, ()),
+                             (self.mumu.set_settings, ({"x": 1},)), (self.mumu.get_settings, ()),
+                             (self.mumu.clone, ()), (self.mumu.app_launch, ("pkg",))):
+                with self.assertRaises(PermissionError, msg=f"{fn.__name__}({idx})"):
+                    fn(idx, *args)
+
+    def test_profile_apply_refuses_others(self):
+        with self.assertRaises(PermissionError):
+            profiles.apply_hardware("0", profiles.PROFILES["low"], restart=False, log=lambda m: None)

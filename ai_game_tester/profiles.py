@@ -95,7 +95,7 @@ def hardware_settings(p: Profile) -> dict:
 
 def apply_hardware(index: str, p: Profile, restart: bool = True, log=print) -> str | None:
     """寫入 MuMu 設定並重開實例（只限歸測試台管理的實例）。回傳新的 adb serial。"""
-    mumu.require_managed(index)
+    mumu.require_own(index)
     values = hardware_settings(p)
     try:
         mumu.set_settings(index, values)

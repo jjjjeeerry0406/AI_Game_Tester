@@ -2,9 +2,9 @@
 
 - 每台實例用編號 0、1、2…，adb 位址 127.0.0.1:<adb_port>。
 - 規格（CPU／記憶體／解析度／GPU／FPS 上限／機型）用 `setting` 改，重開實例後生效。
-- 安全機制：只有「歸測試台管理」的實例才能被改規格、重開、刪除、執行測試。
-  測試台自己新增／複製的實例會自動納入管理；既有實例（例如正在跑其他遊戲的）預設不碰，
-  要用的話在控制台按「納入管理」。
+- 完全隔離：測試台只看得到、只會操作「自己建立的實例」——名稱以 AGT- 開頭，
+  而且記錄在 cache/state.json 裡，兩者都符合才算。同一套 MuMu 上的其他實例
+  （例如你平常玩遊戲用的）不會被列出、不會被 adb 連線、不會被改設定或重開，也沒有辦法把它們加進來。
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from pathlib import Path
 from .config import STATE_FILE, ensure_dirs
 
 PREFIX = "mumu-"
+NAME_PREFIX = "AGT-"     # 測試台建立的實例一律用這個名稱開頭
 
 _CANDIDATES = [
     Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Netease/MuMuPlayer/nx_main/MuMuManager.exe",
@@ -111,12 +112,19 @@ def connect(serial: str) -> None:
                    creationflags=_NO_WINDOW)
 
 
+def own_instances() -> dict[str, dict]:
+    """只回傳測試台自己的實例。"""
+    reg = _registered()
+    return {idx: info for idx, info in instances().items()
+            if idx in reg and str(info.get("name", "")).startswith(NAME_PREFIX)}
+
+
 def running() -> dict[str, str]:
-    """{編號: adb serial}，只列 Android 已開機的實例，並確保 adb 已連上。"""
+    """{編號: adb serial}：測試台自己的實例中 Android 已開機的，並確保 adb 已連上。"""
     if not available():
         return {}
     out = {}
-    for idx, info in instances().items():
+    for idx, info in own_instances().items():
         s = serial_of(info)
         if info.get("is_android_started") and s:
             connect(s)
@@ -127,6 +135,7 @@ def running() -> dict[str, str]:
 def launch(index: str, timeout: int = 300) -> str:
     """開機並等到 Android 開機完成，回傳 adb serial。"""
     index = str(index)
+    require_own(index)
     _run("control", "-v", index, "launch")
     end = time.time() + timeout
     while time.time() < end:
@@ -143,6 +152,7 @@ def launch(index: str, timeout: int = 300) -> str:
 
 
 def shutdown(index: str) -> None:
+    require_own(index)
     _run("control", "-v", str(index), "shutdown")
 
 
@@ -162,31 +172,38 @@ def restart(index: str, timeout: int = 300) -> str:
     return launch(index, timeout)
 
 
-def create(name: str | None = None) -> str:
-    """新增一台 Android 15 實例（自動納入管理），回傳編號。"""
+def _next_name() -> str:
+    used = {str(i.get("name", "")) for i in instances().values()}
+    n = 1
+    while f"{NAME_PREFIX}Test-{n}" in used:
+        n += 1
+    return f"{NAME_PREFIX}Test-{n}"
+
+
+def create() -> str:
+    """新增一台 Android 15 實例（屬於測試台），回傳編號。"""
     before = set(instances())
     _run("create", "-ver", "15", timeout=600)
     new = sorted(set(instances()) - before, key=int)
     if not new:
         raise RuntimeError("MuMu 新增實例失敗")
     idx = new[0]
-    if name:
-        rename(idx, name)
-    set_managed(idx, True)
+    rename(idx, _next_name())
+    _register(idx)
     return idx
 
 
-def clone(src: str, name: str | None = None) -> str:
-    """複製實例（連同已安裝的 Roblox 與登入狀態），新實例自動納入管理。來源要先關機。"""
+def clone(src: str) -> str:
+    """複製測試台自己的實例（連同已安裝的遊戲與登入狀態）。來源要先關機。"""
+    require_own(src)
     before = set(instances())
     _run("clone", "-v", str(src), timeout=900)
     new = sorted(set(instances()) - before, key=int)
     if not new:
         raise RuntimeError("MuMu 複製實例失敗（來源實例需先關機）")
     idx = new[0]
-    if name:
-        rename(idx, name)
-    set_managed(idx, True)
+    rename(idx, _next_name())
+    _register(idx)
     return idx
 
 
@@ -195,7 +212,7 @@ def rename(index: str, name: str) -> None:
 
 
 def delete(index: str) -> None:
-    require_managed(index)
+    require_own(index)
     if instances().get(str(index), {}).get("is_process_started"):
         shutdown(index)
         wait_stopped(index)
@@ -209,6 +226,7 @@ def delete(index: str) -> None:
 # ---------- 設定（規格） ----------
 
 def get_settings(index: str, *keys: str) -> dict:
+    require_own(index)
     args = ["setting", "-v", str(index)]
     if keys:
         for k in keys:
@@ -219,7 +237,7 @@ def get_settings(index: str, *keys: str) -> dict:
 
 
 def set_settings(index: str, values: dict) -> None:
-    require_managed(index)
+    require_own(index)
     args = ["setting", "-v", str(index)]
     for k, v in values.items():
         args += ["-k", k, "-val", str(v)]
@@ -229,18 +247,21 @@ def set_settings(index: str, values: dict) -> None:
 # ---------- App ----------
 
 def app_install(index: str, apk: str) -> None:
+    require_own(index)
     _run("control", "-v", str(index), "app", "install", "-apk", apk, timeout=600)
 
 
 def app_launch(index: str, pkg: str) -> None:
+    require_own(index)
     _run("control", "-v", str(index), "app", "launch", "-pkg", pkg)
 
 
 def app_close(index: str, pkg: str) -> None:
+    require_own(index)
     _run("control", "-v", str(index), "app", "close", "-pkg", pkg)
 
 
-# ---------- 管理名單 ----------
+# ---------- 測試台的實例名單 ----------
 
 def _load_state() -> dict:
     try:
@@ -256,34 +277,37 @@ def _save_state(st: dict) -> None:
     STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def managed() -> dict[str, dict]:
-    """{編號: {"profile": 規格 id 或 None}}"""
+def _registered() -> dict[str, dict]:
     with _state_lock:
         return _load_state()["managed"]
 
 
-def is_managed(index: str) -> bool:
-    return str(index) in managed()
-
-
-def set_managed(index: str, on: bool) -> None:
+def _register(index: str) -> None:
     with _state_lock:
         st = _load_state()
-        if on:
-            st["managed"].setdefault(str(index), {"profile": None})
-        else:
-            st["managed"].pop(str(index), None)
+        st["managed"].setdefault(str(index), {"profile": None})
         _save_state(st)
 
 
+def managed() -> dict[str, dict]:
+    """{編號: {"profile": 規格 id 或 None}}：測試台自己的實例（名單＋名稱都符合）。"""
+    reg = _registered()
+    own = own_instances() if available() else {}
+    return {i: reg[i] for i in own}
+
+
+def is_own(index: str) -> bool:
+    return str(index) in managed()
+
+
 def set_profile_tag(index: str, profile_id: str | None) -> None:
+    require_own(index)
     with _state_lock:
         st = _load_state()
         st["managed"].setdefault(str(index), {})["profile"] = profile_id
         _save_state(st)
 
 
-def require_managed(index: str) -> None:
-    if not is_managed(index):
-        raise PermissionError(f"{PREFIX}{index} 不歸測試台管理（避免動到你其他用途的模擬器）。"
-                              "確定要用它測試的話，請先在控制台按「納入管理」。")
+def require_own(index: str) -> None:
+    if not is_own(index):
+        raise PermissionError(f"{PREFIX}{index} 不是測試台建立的實例，測試台不會操作它。")

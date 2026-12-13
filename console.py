@@ -1,6 +1,7 @@
 """AI Game Tester 控制台。
 
-左邊：嵌入的模擬器畫面（只嵌入歸測試台管理的實例）。
+左邊：嵌入的模擬器畫面。
+測試台只看得到、只會操作自己建立的 MuMu 實例（名稱 AGT- 開頭），同一套 MuMu 上的其他實例完全不碰。
 右邊分頁：模擬器（多開管理、規格）／測試（Claude 操控壓測）／Bug／效能（即時曲線）／日誌。
 
     python console.py
@@ -50,7 +51,7 @@ class Console(tk.Tk):
 
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True)
-        self.screens = ttk.LabelFrame(paned, text="模擬器畫面（測試台管理的實例）", padding=4)
+        self.screens = ttk.LabelFrame(paned, text="模擬器畫面（測試台的實例）", padding=4)
         paned.add(self.screens, weight=3)
         right = ttk.Frame(paned)
         paned.add(right, weight=2)
@@ -114,23 +115,22 @@ class Console(tk.Tk):
     def _build_instances_tab(self):
         f = ttk.Frame(self.nb, padding=8)
         self.nb.add(f, text="模擬器")
-        cols = ("name", "state", "managed", "profile", "game")
+        cols = ("name", "state", "profile", "game")
         self.tree = ttk.Treeview(f, columns=cols, height=9, selectmode="extended")
         self.tree.heading("#0", text="實例")
         self.tree.column("#0", width=80)
-        for c, t, w in zip(cols, ("名稱", "狀態", "管理", "目前規格", "受測遊戲"), (150, 90, 60, 120, 80)):
+        for c, t, w in zip(cols, ("名稱", "狀態", "目前規格", "受測遊戲"), (150, 90, 120, 80)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center")
         self.tree.pack(fill="x")
         ttk.Label(f, foreground="gray", wraplength=560, justify="left",
-                  text="只有「管理＝是」的實例能被改規格、重開、刪除、測試。測試台新增／複製的實例自動納入；"
-                       "既有實例（例如你平常在玩的）預設不碰。").pack(fill="x", pady=4)
+                  text="這裡只列出測試台自己建立的實例（名稱 AGT- 開頭）。同一套 MuMu 上的其他實例"
+                       "（例如你平常玩遊戲用的）不會出現在這裡，測試台也不會連線、改設定或重開它們。").pack(fill="x", pady=4)
 
         g = ttk.Frame(f)
         g.pack(fill="x", pady=4)
         btns = [("重新整理", self.refresh), ("啟動", self.start_sel), ("關閉", self.stop_sel),
-                ("新增實例", self.create_inst), ("複製實例", self.clone_inst), ("刪除", self.delete_sel),
-                ("納入管理", lambda: self.set_managed(True)), ("解除管理", lambda: self.set_managed(False))]
+                ("新增實例", self.create_inst), ("複製實例", self.clone_inst), ("刪除", self.delete_sel)]
         for i, (t, cmd) in enumerate(btns):
             ttk.Button(g, text=t, command=cmd, width=11).grid(row=i // 4, column=i % 4, padx=2, pady=2)
 
@@ -169,7 +169,7 @@ class Console(tk.Tk):
 
         def work():
             try:
-                insts = mumu.instances()
+                insts = mumu.own_instances()
                 man = mumu.managed()
                 pkg = self.game().package
                 rows = {}
@@ -177,14 +177,14 @@ class Console(tk.Tk):
                     serial = mumu.serial_of(info)
                     started = info.get("is_android_started")
                     has_game = ""
-                    if started and serial and idx in man:
+                    if started and serial:
                         mumu.connect(serial)
                         from ai_game_tester.device import Device
                         has_game = "已安裝" if Device(serial).is_installed(pkg) else "未安裝"
                     prof = (man.get(idx) or {}).get("profile")
                     rows[idx] = {"info": info, "serial": serial, "name": info.get("name", ""),
                                  "state": "執行中" if started else ("開機中" if info.get("is_process_started") else "已關閉"),
-                                 "managed": idx in man, "profile": profiles.PROFILES[prof].name if prof in profiles.PROFILES else "",
+                                 "managed": True, "profile": profiles.PROFILES[prof].name if prof in profiles.PROFILES else "",
                                  "profile_id": prof, "game": has_game,
                                  "hwnd": int(info["main_wnd"], 16) if info.get("main_wnd") and info.get("is_process_started") else 0}
                 self.after(0, self._apply_refresh, rows)
@@ -201,26 +201,19 @@ class Console(tk.Tk):
         for idx in sorted(rows, key=int):
             r = rows[idx]
             self.tree.insert("", "end", iid=idx, text=f"mumu-{idx}",
-                             values=(r["name"], r["state"], "是" if r["managed"] else "否", r["profile"], r["game"]))
+                             values=(r["name"], r["state"], r["profile"], r["game"]))
         self.tree.selection_set([i for i in sel if i in rows])
         self._refresh_test_targets()
         self._sync_embed()
 
-    def _need_sel(self, managed_only=True) -> list[str]:
-        sel = self.selected()
+    def _need_sel(self) -> list[str]:
+        sel = [i for i in self.selected() if i in self.instances]
         if not sel:
             messagebox.showinfo("請選擇", "請先在清單中選擇實例")
-            return []
-        if managed_only:
-            bad = [i for i in sel if not self.instances.get(i, {}).get("managed")]
-            if bad:
-                messagebox.showwarning("未納入管理", f"{', '.join('mumu-' + i for i in bad)} 不歸測試台管理。\n"
-                                       "確定要用它們測試的話，先按「納入管理」。")
-                return []
         return sel
 
     def start_sel(self):
-        for i in self._need_sel(managed_only=False):
+        for i in self._need_sel():
             self.bg(f"啟動 mumu-{i}", mumu.launch, i)
 
     def stop_sel(self):
@@ -231,7 +224,7 @@ class Console(tk.Tk):
         self.bg("新增 MuMu 實例", lambda: f"mumu-{mumu.create()}")
 
     def clone_inst(self):
-        sel = self._need_sel(managed_only=False)
+        sel = self._need_sel()
         if len(sel) != 1:
             if sel:
                 messagebox.showinfo("複製", "請只選一台來源實例（需先關機）")
@@ -243,15 +236,6 @@ class Console(tk.Tk):
         if sel and messagebox.askyesno("刪除", f"確定刪除 {', '.join('mumu-' + i for i in sel)}？資料無法復原。"):
             for i in sel:
                 self.bg(f"刪除 mumu-{i}", mumu.delete, i)
-
-    def set_managed(self, on: bool):
-        sel = self._need_sel(managed_only=False)
-        if on and sel and not messagebox.askyesno(
-                "納入管理", "納入管理後，測試台可以改這些實例的規格、重開、執行壓力測試（會操作畫面）。\n確定？"):
-            return
-        for i in sel:
-            mumu.set_managed(i, on)
-        self.refresh()
 
     def apply_profile(self):
         pid = profile_from_choice(self.prof_var.get())
@@ -408,7 +392,7 @@ class Console(tk.Tk):
             return
         targets = list(self.ttree.selection())
         if not targets:
-            messagebox.showinfo("選擇實例", "請在「參與測試的實例」中選擇至少一台（只列出歸測試台管理的實例）")
+            messagebox.showinfo("選擇實例", "請在「參與測試的實例」中選擇至少一台")
             return
         g = self.game()
         if not g.package:
@@ -630,7 +614,7 @@ class Console(tk.Tk):
                 changed = True
         if changed:
             self._layout()
-        self.screen_hint.set("" if self.slots else "沒有執行中的「測試台管理」實例")
+        self.screen_hint.set("" if self.slots else "沒有執行中的測試台實例（在「模擬器」分頁按「新增實例」或「啟動」）")
 
     def _drop(self, idx, release):
         slot = self.slots.pop(idx)
