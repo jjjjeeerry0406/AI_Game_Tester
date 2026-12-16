@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import csv
+import dataclasses
 import io
 import json
 import re
@@ -71,6 +72,9 @@ class TestRun(threading.Thread):
         self.knowledge = knowledge or GameKnowledge(game.package, opts.target, game.name)
         self.run_id = Path(run_dir).name
         self.assignment: dict | None = None
+        # 遊戲預設：沒填測試重點就用遊戲的預設任務；不允許干擾性操作的遊戲一律關掉
+        opts = dataclasses.replace(opts, focus=opts.focus.strip() or game.default_focus,
+                                   disruptive=opts.disruptive and game.allow_disruptive)
         self.index, self.serial, self.game, self.opts = str(index), serial, game, opts
         self.profile = profiles.PROFILES.get(profile_id or "")
         self.name_ = f"mumu-{index}"

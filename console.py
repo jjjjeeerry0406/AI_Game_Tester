@@ -26,6 +26,7 @@ from ai_game_tester.session import Session, install_game, save_apks
 FONT = ("Microsoft JhengHei UI", 10)
 SERIES = report.SERIES_LIGHT
 PROFILE_CHOICES = ["（不變更）"] + [f"{p.id}｜{p.name}" for p in profiles.PROFILES.values()]
+CUSTOM_GAME = "自訂 APK"
 MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 PHONE_RATIO = 9 / 16
 
@@ -280,7 +281,8 @@ class Console(tk.Tk):
         self.pkg_var = tk.StringVar(value=games.ROBLOX.package)
         self.target_var = tk.StringVar()
         ttk.Label(g, text="遊戲").grid(row=0, column=0, sticky="w")
-        cb = ttk.Combobox(g, textvariable=self.game_var, values=["Roblox", "自訂 APK"], state="readonly", width=12)
+        cb = ttk.Combobox(g, textvariable=self.game_var, values=[p.name for p in games.PRESETS.values()] + [CUSTOM_GAME],
+                          state="readonly", width=22)
         cb.grid(row=0, column=1, sticky="w")
         cb.bind("<<ComboboxSelected>>", lambda e: self._game_changed())
         ttk.Label(g, text="套件名稱").grid(row=0, column=2, padx=(10, 2))
@@ -352,18 +354,23 @@ class Console(tk.Tk):
         self.plan_var = tk.StringVar()
         ttk.Label(f, textvariable=self.plan_var, foreground="#1757ac", wraplength=600, justify="left").pack(fill="x", pady=4)
 
+    def _preset(self) -> games.Game | None:
+        return next((p for p in games.PRESETS.values() if p.name == self.game_var.get()), None)
+
     def _game_changed(self):
-        custom = self.game_var.get() != "Roblox"
-        self.pkg_entry.configure(state="normal" if custom else "disabled")
-        if not custom:
-            self.pkg_var.set(games.ROBLOX.package)
-        self.target_lbl.configure(text="目標" if custom else "Place ID")
-        self.target_help.configure(text=games.custom("x").target_label if custom else games.ROBLOX.target_label)
+        preset = self._preset()
+        self.pkg_entry.configure(state="disabled" if preset else "normal")
+        if preset:
+            self.pkg_var.set(preset.package)
+        self.target_lbl.configure(text="Place ID" if preset is games.ROBLOX else "目標")
+        self.target_help.configure(text=(preset or games.custom("x")).target_label)
+        if preset and not preset.allow_disruptive:
+            self.disrupt_var.set(False)
+        if preset and preset.default_focus:
+            self.log(f"{preset.name}：測試重點留空時，Claude 會照這款遊戲的預設任務進行")
 
     def game(self) -> games.Game:
-        if self.game_var.get() == "Roblox":
-            return games.ROBLOX
-        return games.custom(self.pkg_var.get().strip())
+        return self._preset() or games.custom(self.pkg_var.get().strip())
 
     def _refresh_test_targets(self):
         sel = set(self.ttree.selection())

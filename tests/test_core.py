@@ -520,3 +520,18 @@ class TestIsolation(unittest.TestCase):
     def test_profile_apply_refuses_others(self):
         with self.assertRaises(PermissionError):
             profiles.apply_hardware("0", profiles.PROFILES["low"], restart=False, log=lambda m: None)
+
+
+class TestGamePresets(unittest.TestCase):
+    def test_aov_defaults_applied(self):
+        from ai_game_tester import games
+        from ai_game_tester.runner import RunOptions, TestRun
+        opts = RunOptions(disruptive=True)
+        r = TestRun("9", "x", games.AOV, None, opts, Path(tempfile.mkdtemp()), log=lambda m: None)
+        self.assertFalse(r.opts.disruptive)
+        self.assertIn("訓練營", r.opts.focus)
+        self.assertTrue(opts.disruptive)          # 共用的選項不被改動
+        r2 = TestRun("9", "x", games.AOV, None, RunOptions(focus="只測商城"), Path(tempfile.mkdtemp()),
+                     log=lambda m: None)
+        self.assertEqual(r2.opts.focus, "只測商城")
+        self.assertIn("aov", games.PRESETS)

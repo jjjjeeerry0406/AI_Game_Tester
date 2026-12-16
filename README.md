@@ -178,6 +178,8 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 
 - 在「測試重點」寫下遊戲的操作方式與想重點測的功能，Claude 探索會快很多。
   也可以在 [ai_game_tester/games.py](ai_game_tester/games.py) 為你的遊戲加一個預設（`hints`、`error_patterns`、深層連結）。
+  預設還可以設定 `default_focus`（測試重點留空時 Claude 的預設任務）和 `allow_disruptive=False`（不切背景、不斷網、不重開）。
+  內建範例：`--game aov`（傳說對決）只在訓練營練習、學會玩好一隻英雄，不會進入配對真人的模式，也不會購買任何東西。
 - 遊戲若有自己的錯誤 log（例如 `Debug.LogError`），把關鍵字加進 `error_patterns`，就會自動記成 bug。
 - 需要登入的遊戲，先在模擬器手動登入測試帳號再複製實例。
 

@@ -25,7 +25,7 @@ def main(argv=None):
     sub.add_parser("create", help="新增一台測試用實例")
     r = sub.add_parser("run")
     r.add_argument("plan", nargs="+", help="實例編號，可加規格：2:low 3:flagship")
-    r.add_argument("--game", default="roblox", help="roblox 或 custom")
+    r.add_argument("--game", default="roblox", help="roblox、aov（傳說對決）或 custom")
     r.add_argument("--package", default="", help="自訂遊戲的套件名稱")
     r.add_argument("--target", default="", help="Roblox place ID 等")
     r.add_argument("--minutes", type=float, default=30)
