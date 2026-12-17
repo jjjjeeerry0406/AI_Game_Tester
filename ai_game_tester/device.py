@@ -1,10 +1,18 @@
-"""adb 包裝：shell、截圖、觸控輸入、前景 App。"""
+"""adb 包裝：shell、截圖、觸控輸入、前景 App。
+
+給了 MuMu 實例編號、而且是測試台自己的實例時，截圖和觸控改走 MuMu 內建介面（nemu.py），
+快一百倍以上；連不上或出錯就自動退回 adb。
+"""
 from __future__ import annotations
 
+import io
 import subprocess
+import threading
 import time
 
-from . import mumu
+import numpy as np
+
+from . import mumu, nemu
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -14,9 +22,89 @@ class AdbError(RuntimeError):
 
 
 class Device:
-    def __init__(self, serial: str):
+    def __init__(self, serial: str, index: str | int | None = None, log=None):
         self.serial = serial
         self.adb_exe = mumu.adb_path()
+        self.index = None if index is None else str(index)
+        self._log = log or (lambda msg: None)
+        self._nemu: nemu.Nemu | None = None
+        self._nemu_state = "off" if self.index is None or nemu.disabled() else "unknown"
+        self._nemu_lock = threading.Lock()
+        self._nemu_retry_at = 0.0
+
+    # ---------- MuMu 內建介面（快速截圖／觸控） ----------
+
+    NEMU_RETRY_S = 30.0
+
+    def fast(self) -> nemu.Nemu | None:
+        """回傳可用的 Nemu 連線；第一次呼叫時才連線。連不上就先用 adb，30 秒後再試；
+        不是測試台實例／找不到 DLL 則永久用 adb。"""
+        if self._nemu_state == "on":
+            return self._nemu
+        if self._nemu_state != "unknown" or time.time() < self._nemu_retry_at:
+            return None
+        with self._nemu_lock:
+            if self._nemu_state == "unknown" and time.time() >= self._nemu_retry_at:
+                try:
+                    self._nemu = self._connect_nemu()
+                    self._nemu_state = "on"
+                    self._log(f"截圖／觸控改用 MuMu 內建介面（{self._nemu.w}x{self._nemu.h}）")
+                except (PermissionError, nemu.NemuDllMissing) as e:
+                    self._nemu_state = "off"
+                    self._log(f"不使用 MuMu 內建介面：{e}")
+                except Exception as e:   # noqa: BLE001
+                    self._nemu = None
+                    self._nemu_retry_at = time.time() + self.NEMU_RETRY_S
+                    self._log(f"MuMu 內建介面暫時無法使用，先用 adb：{e}")
+        return self._nemu if self._nemu_state == "on" else None
+
+    def _connect_nemu(self) -> nemu.Nemu:
+        n = self._nemu_open()
+        try:
+            self._verify_same_device(n)
+        except Exception:
+            n.close()
+            raise
+        return n
+
+    def _nemu_open(self) -> nemu.Nemu:
+        # 隔離：只有測試台自己建立的實例才會連（使用者自己的 MuMu 實例絕不碰）
+        if not mumu.is_own(self.index):
+            raise PermissionError(f"mumu-{self.index} 不是測試台的實例")
+        return nemu.Nemu(self.index, mumu.manager())
+
+    def _verify_same_device(self, n: nemu.Nemu) -> None:
+        """確認 DLL 連到的就是這個 adb serial 的那台（比對兩邊截圖）。"""
+        from PIL import Image
+
+        def small(img):
+            return np.asarray(img.convert("L").resize((64, 64)), np.float32)
+
+        for _ in range(3):
+            ref = small(Image.open(io.BytesIO(self._adb_screenshot())))
+            diff = float(np.abs(small(Image.fromarray(n.capture())) - ref).mean())
+            if diff < 20:
+                return
+        raise RuntimeError(f"DLL 畫面與 adb 畫面不一致（差異 {diff:.0f}），可能連到別台")
+
+    def _nemu_failed(self, e: Exception) -> None:
+        with self._nemu_lock:
+            if self._nemu_state == "on":
+                self._nemu_state = "unknown"
+                self._nemu_retry_at = time.time() + self.NEMU_RETRY_S
+                self._log(f"MuMu 內建介面出錯，先改用 adb，稍後重連：{e}")
+                try:
+                    self._nemu.close()
+                except Exception:   # noqa: BLE001
+                    pass
+                self._nemu = None
+
+    def close(self) -> None:
+        with self._nemu_lock:
+            if self._nemu:
+                self._nemu.close()
+                self._nemu = None
+            self._nemu_state = "off"
 
     # ---------- 基本 ----------
 
@@ -55,6 +143,26 @@ class Device:
     # ---------- 畫面 ----------
 
     def screenshot_png(self) -> bytes:
+        n = self.fast()
+        if n:
+            try:
+                return n.png()
+            except Exception as e:   # noqa: BLE001
+                self._nemu_failed(e)
+        return self._adb_screenshot()
+
+    def screenshot_array(self) -> np.ndarray:
+        """RGB 陣列 (高, 寬, 3)；走 MuMu 內建介面時不必編解碼 PNG，最快。"""
+        n = self.fast()
+        if n:
+            try:
+                return n.capture()
+            except Exception as e:   # noqa: BLE001
+                self._nemu_failed(e)
+        from PIL import Image
+        return np.asarray(Image.open(io.BytesIO(self._adb_screenshot())).convert("RGB"))
+
+    def _adb_screenshot(self) -> bytes:
         data = self.adb("exec-out", "screencap -p", binary=True, timeout=30)
         if not data.startswith(b"\x89PNG"):
             raise AdbError("截圖失敗")
@@ -72,19 +180,44 @@ class Device:
 
     # ---------- 輸入 ----------
 
+    def _fast_input(self, fn, *args) -> bool:
+        n = self.fast()
+        if not n:
+            return False
+        try:
+            getattr(n, fn)(*args)
+            return True
+        except Exception as e:   # noqa: BLE001
+            self._nemu_failed(e)
+            return False
+
     def tap(self, x: int, y: int) -> None:
-        self.shell(f"input tap {int(x)} {int(y)}")
+        if not self._fast_input("tap", x, y):
+            self.shell(f"input tap {int(x)} {int(y)}")
 
     def long_press(self, x: int, y: int, ms: int = 800) -> None:
-        self.shell(f"input swipe {int(x)} {int(y)} {int(x)} {int(y)} {int(ms)}")
+        if not self._fast_input("swipe", x, y, x, y, ms):
+            self.shell(f"input swipe {int(x)} {int(y)} {int(x)} {int(y)} {int(ms)}")
 
     def swipe(self, x1, y1, x2, y2, ms: int = 300, background: bool = False) -> None:
+        """background=True 時不等滑動結束（走 MuMu 介面時可以同時再點別處＝多指）。"""
+        if self._fast_input("swipe_async" if background else "swipe", x1, y1, x2, y2, ms):
+            return
         cmd = f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}"
         self.shell(cmd + " &" if background else cmd)
 
     def rapid_tap(self, x: int, y: int, count: int = 20) -> None:
-        """一次 adb 連線內連點（壓力測試用，比逐次呼叫快很多）。"""
+        """連點（壓力測試用）。"""
         count = max(1, min(int(count), 200))
+        n = self.fast()
+        if n:
+            try:
+                for _ in range(count):
+                    n.tap(x, y, 30)
+                    time.sleep(0.02)
+                return
+            except Exception as e:   # noqa: BLE001
+                self._nemu_failed(e)
         self.shell(f"for i in $(seq {count}); do input tap {int(x)} {int(y)}; done", timeout=120)
 
     def key(self, code: str) -> None:

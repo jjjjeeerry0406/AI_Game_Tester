@@ -197,7 +197,8 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 | `console.py` | 控制台（多開、規格、測試、Bug、即時效能、日誌） |
 | `run_test.py` | 命令列 |
 | `ai_game_tester/mumu.py` | MuMuManager 控制；只允許操作測試台自己的實例 |
-| `ai_game_tester/device.py` | adb：截圖、觸控、App 控制 |
+| `ai_game_tester/device.py` | adb：截圖、觸控、App 控制；測試台自己的 MuMu 實例優先走 `nemu.py` |
+| `ai_game_tester/nemu.py` | MuMu 內建截圖／觸控介面（`external_renderer_ipc.dll`）：截圖約 5～15 ms、觸控約 10 ms、支援多指 |
 | `ai_game_tester/profiles.py` | 手機規格、網路模擬、背景負載、斷網 |
 | `ai_game_tester/metrics.py` | 效能取樣（SurfaceFlinger 畫格時間、/proc） |
 | `ai_game_tester/monitor.py` | logcat 監看 |
@@ -207,6 +208,21 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 | `ai_game_tester/runner.py`、`session.py` | 單台測試流程、多台平行測試 |
 | `ai_game_tester/bugs.py`、`report.py` | Bug 紀錄、HTML 報告 |
 | `ai_game_tester/embed.py` | 把模擬器視窗嵌入控制台 |
+
+## 快速截圖與多指觸控（MuMu 內建介面）
+
+測試台自己的 MuMu 實例會自動改用 MuMu 安裝目錄裡的 `external_renderer_ipc.dll` 截圖和觸控，不經過 adb：
+
+| | MuMu 內建介面 | adb |
+|---|---|---|
+| 截圖（1080x2400） | 約 5～15 ms | 約 570 ms |
+| 點擊 | 約 10～40 ms | 約 300 ms |
+| 多指 | 支援（例如按住搖桿同時放技能） | 只能單指 |
+
+- 只會連「測試台自己建立的實例」，第一次連線時會比對 DLL 與 adb 的畫面，確認是同一台才使用。
+- 連不上或出錯會自動退回 adb，30 秒後再試。設定環境變數 `AGT_NO_NEMU=1` 可以強制全部走 adb。
+- 座標以目前方向的畫面為準（橫向遊戲就用橫向座標）。
+- 其他模擬器和實體手機仍然走 adb。
 
 ## 測試
 

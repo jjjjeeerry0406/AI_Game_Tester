@@ -82,7 +82,7 @@ class TestRun(threading.Thread):
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "steps").mkdir(exist_ok=True)
         self._log = log
-        self.dev = Device(serial)
+        self.dev = Device(serial, index=index, log=self.log)
         self.bugs = BugStore(self.dir, self.name_, self.profile.name if self.profile else "預設")
         self.status = Status()
         self.samples: list[dict] = []
@@ -576,6 +576,7 @@ class TestRun(threading.Thread):
                 pass
         if self._csv:
             self._csv[0].close()
+        self.dev.close()
         metrics = summarize(self.samples, self.sampler.frame_times if self.sampler else None)
         regression = {}
         try:   # 和上次同遊戲、同規格的測試比較
