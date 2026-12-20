@@ -45,6 +45,14 @@ def _insert(p: Path, name: str, line: str) -> None:
     p.write_text(head + "\n" + line + "\n" + text[j:], encoding="utf-8")
 
 
+def set_block(game: str, name: str, body: str, folder: Path | None = None) -> None:
+    """整段取代一個 AUTO 區塊（例如「最近一次錄影檢討」，只保留最新的）。"""
+    p = path_of(game, folder)
+    text = p.read_text(encoding="utf-8")
+    i, j = _block(text, name)
+    p.write_text(text[:i] + "\n" + body.strip("\n") + "\n" + text[j:], encoding="utf-8")
+
+
 def _key(s: str) -> str:
     return re.sub(r"[\s，。、,.;；:：（）()「」]+", "", s).lower()
 

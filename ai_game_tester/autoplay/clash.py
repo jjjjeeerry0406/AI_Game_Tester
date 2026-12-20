@@ -35,6 +35,10 @@ BRIDGE_Y = 1130                       # 我方橋頭（剛過河往下一點）
 RIVER_Y = 1010
 OWN_BACK_Y = 1640                     # 國王塔兩側後方（場地下緣圍欄約 y=1700，再下去放不了）
 FIELD_BOTTOM_Y = 1660
+ENEMY_KING = (540, 330)
+KING_BACK_X = {"left": 400, "right": 680}   # 國王塔後方偏左／偏右（正後方被塔擋住不能放）
+FIREBALL_R = 150           # 火球爆炸半徑約 2.5 格
+SPREAD_MIN = 130           # 我方部隊彼此至少隔這麼遠
 ENEMY_TOWER = {"left": (220, 520), "right": (860, 520)}
 TEMPLATE_DIR = config.CACHE_DIR / "autoplay" if hasattr(config, "CACHE_DIR") else Path("cache/autoplay")
 CARD_TEMPLATES = "clash_card_templates.npz"
@@ -93,6 +97,35 @@ class Frame:
     hand: list = field(default_factory=list)   # [(名稱 or None, 可負擔)]
     enemies: list = field(default_factory=list)  # [(x, y)] 敵方單位（紅色等級標記）
     result: str | None = None                  # "win" / "lose" / None
+    enemy_hp: dict = field(default_factory=dict)  # {"left"/"right": 0～1 或 None（看不到／塔倒）}
+
+
+# 塔血條（1080x2400 基準）：x 起點、x 終點、y 範圍。已用畫面上的血量數字校正（誤差 < 3%）。
+OWN_BARS = {"left": (176, 308, 1418, 1450), "right": (814, 944, 1418, 1450)}
+ENEMY_BARS = {"left": (177, 308, 392, 422), "right": (815, 944, 392, 422)}
+
+
+def bar_frac(img, x0, x1, y0, y1, color: str) -> float | None:
+    """血條剩餘比例 0～1；整條找不到回傳 None（被擋住、塔倒了、或還沒受傷的國王塔）。"""
+    sx, _ = sc(img.shape)
+    r = crop(img, x0 - 10, y0, x1 + 10, y1).astype(int)
+    if color == "blue":
+        m = (r[..., 2] > 170) & (r[..., 2] - r[..., 0] > 60) & (r[..., 1] > 110)
+    else:
+        m = (r[..., 0] > 180) & (r[..., 1] < 90) & (r[..., 2] < 120)
+    white = (r > 200).all(axis=-1)              # 血條上的血量數字（白字）也算血條的一部分
+    col = (m.sum(axis=0) >= 2) | (white.sum(axis=0) >= 3)
+    idx = np.where(col)[0]
+    if len(idx) == 0 or idx[0] > 35 * sx:       # 左端附近沒有藍／紅色：不是血條
+        return None
+    # 從左端往右走，只接受連續的血條（容許數字造成的小缺口）；旁邊部隊的血條、等級標記不算
+    gap, end = int(8 * sx) + 1, idx[0]
+    for c in idx[1:]:
+        if c - end > gap:
+            break
+        end = c
+    right = x0 - 10 + end / sx
+    return float(np.clip((right - x0) / (x1 - x0), 0, 1))
 
 
 class Vision:
@@ -114,6 +147,7 @@ class Vision:
         f.elixir = round(float(pink.any(axis=0).mean()) * 10, 1)
         f.hand = [self.card(img, x) for x in SLOTS]
         f.enemies = self.enemies(img)
+        f.enemy_hp = {k: bar_frac(img, *v, "red") for k, v in ENEMY_BARS.items()}
         return f
 
     def card(self, img, cx) -> tuple[str | None, bool]:
@@ -186,109 +220,213 @@ class Play:
 
 
 class Strategy:
-    """規則式策略（參考網路上 1 階競技場常見的「巨人＋迷你皮卡」牌組打法）。
+    """規則式策略 v3：參考真人示範（3:0、約 1 分鐘拆完）與錄影檢討（v2.2 三場勝但塔損 107～184%）。
 
-    v2（第一輪 3 場：守太多、巨人只推 1 次的那場輸了）：
-    1. 讓塔先打：單一敵人在塔的射程外（y < TOWER_ZONE_Y）不出牌；成群或靠近塔才守。
-    2. 每路防守冷卻 3.5 秒（敵人已到塔前 2 秒），一次只派一張最便宜合適的卡。
-    3. 成群（3 個以上）→ 箭雨。
-    4. 守住後 8 秒內聖水 ≥ 6 → 同一路放巨人反攻（防守部隊剛好跟在後面）。
-    5. 平常聖水 ≥ 8、雙倍聖水 ≥ 6 就推進；巨人 2.5 秒後補遠程／迷你皮卡。
-    6. 聖水滿又沒巨人 → 火球補塔，或便宜部隊從國王塔後方循環。
+    防守（目標：塔不受傷）
+    1. 敵人一過河就處理，不再「讓塔先打」；同一路 1.2 秒後可以再補一張（敵人越多、越靠近塔越要補）。
+    2. 1～2 隻：迷你皮卡／騎士放在敵人前方擋路（稍微往場中間拉，讓兩座塔都打得到）；
+       3 隻以上：先箭雨，再放火槍手／弓箭手在塔前輸出。遠程、空中部隊一律放在塔前，不放在橋頭。
+    3. 出牌後 0.9 秒內，把剛花掉的聖水先扣掉（聖水條慢半拍），避免連出兩張其實買不起的牌。
+    進攻（集中一路、整團推進）
+    4. 只推「對方血最少的那一路」，不再每次換路；拆掉一座塔後持續同一路打國王塔。
+    5. 聖水 ≥ 9（雙倍聖水 ≥ 7）才開推：巨人放在自己公主塔前，支援 0.8 秒內放在巨人正後方，一起走過去；
+       巨人過河時再補第二張支援。守住後 6 秒內聖水 ≥ 5 → 在防守部隊前方放巨人反攻。
+    6. 對方某路塔倒了：那一路的對方半場也能放，近戰／弓箭手直接放到國王塔前。
+    7. 聖水快滿又沒有巨人：最便宜的部隊放在推進那一路的後場；最後 60 秒火球直接打塔。
     """
-    TOWER_ZONE_Y = 1280        # 比這更靠近我方塔＝在塔射程裡，要處理
-    DEFEND_CD, DEFEND_CD_CLOSE = 3.5, 2.0
-    COUNTER_WINDOW = 8.0
+    DEFEND_CD = 1.2
+    PLAY_GAP = 0.5
+    COUNTER_WINDOW = 6.0
+    WAVE_RESET = 3.0
+    POCKET_Y = 760              # 對方塔倒後，該路對方半場可放的位置（國王塔前）
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.battle_start: float | None = None
         self.last_play = 0.0
-        self.pending_support: tuple[float, str] | None = None   # (時間, 路線)
-        self.lane = "right"
+        self.recent: list[tuple[float, int]] = []                   # (時間, 花掉的聖水)
+        self.supports: list[tuple[float, str, int, tuple]] = []     # (時間, 路線, y, 卡牌順序)
         self.last_defend: dict[str, float] = {}
-        self.counter: tuple[float, str] | None = None            # (守住的時間, 路線)
+        self.wave_defenders: dict[str, int] = {"left": 0, "right": 0}
+        self.last_threat: dict[str, float] = {}
+        self.counter: tuple[float, str] | None = None
+        self.enemy_hp = {"left": 1.0, "right": 1.0}
+        self.enemy_down: set[str] = set()
+        self._missing: dict[str, float] = {}
+        self.placed: list[tuple[float, int, int]] = []              # (時間, x, y) 我方放過的部隊
 
     def reset(self):
         self.__init__(self.clock)
 
-    def double_elixir(self) -> bool:
-        return self.battle_start is not None and self.clock() - self.battle_start > 120
+    def elapsed(self) -> float:
+        return 0.0 if self.battle_start is None else self.clock() - self.battle_start
 
+    def double_elixir(self) -> bool:
+        return self.elapsed() > 120
+
+    # --- 狀態追蹤
+    def _track_towers(self, f: Frame, now: float):
+        for lane in ("left", "right"):
+            v = (f.enemy_hp or {}).get(lane)
+            if v is None:
+                if self.enemy_hp[lane] < 0.35 and lane not in self.enemy_down:
+                    since = self._missing.setdefault(lane, now)
+                    if now - since > 2.5:
+                        self.enemy_down.add(lane)
+            else:
+                self._missing.pop(lane, None)
+                self.enemy_hp[lane] = min(self.enemy_hp[lane], v)
+
+    def push_lane(self) -> str:
+        if self.enemy_down:
+            return sorted(self.enemy_down)[0]
+        return min(("left", "right"), key=lambda k: (self.enemy_hp[k], k != "left"))
+
+    # --- 決策
     def decide(self, f: Frame) -> Play | None:
         now = self.clock()
         if self.battle_start is None:
             self.battle_start = now
-        if now - self.last_play < 0.9:
+        self._track_towers(f, now)
+        if now - self.last_play < self.PLAY_GAP:
             return None
+        self.recent = [(t, c) for t, c in self.recent if now - t < 0.9]
+        elixir = f.elixir - sum(c for _, c in self.recent)
         hand = {name: i for i, (name, ok) in enumerate(f.hand) if name}
         cost = lambda n: CARDS.get(n, {}).get("cost", 10)
-        can = lambda n: n in hand and cost(n) <= f.elixir + 0.05
-        double = self.double_elixir()
+        can = lambda n: n in hand and cost(n) <= elixir + 0.05
 
-        threats = sorted([e for e in f.enemies if e[1] > RIVER_Y - 60], key=lambda e: -e[1])
-        if threats:
-            tx, ty = threats[0]
-            lane = "left" if tx < 540 else "right"
-            near = [e for e in threats if abs(e[0] - tx) < 220 and abs(e[1] - ty) < 260]
-            if len(near) >= 3 and can("arrows"):
-                cx = int(np.mean([e[0] for e in near])); cy = int(np.mean([e[1] for e in near]))
-                return self._go(hand["arrows"], "arrows", cx, cy, f"箭雨清 {len(near)} 隻", now)
-            close = ty > self.TOWER_ZONE_Y
-            if not close and len(near) < 2:
-                return None                                   # 單一敵人還沒到塔前：讓塔先打、存聖水
-            cd = self.DEFEND_CD_CLOSE if close else self.DEFEND_CD
-            if now - self.last_defend.get(lane, 0) > cd:
-                for n in DEFENSE_ORDER:
-                    if can(n):
-                        role = CARDS[n]["role"]
-                        dy = 380 if role in ("ranged", "air") else 180
-                        x = int(np.clip(tx, 120, 960))
-                        y = int(np.clip(ty + dy, BRIDGE_Y, FIELD_BOTTOM_Y))
-                        self.last_defend[lane] = now
-                        self.counter = (now, lane)
-                        return self._go(hand[n], n, x, y, f"防守 {lane}（敵 {len(threats)}）", now)
+        p = self._defend(f, now, hand, can)
+        if p:
+            return p
+        if any(e[1] > RIVER_Y - 20 for e in f.enemies):   # 敵人還在我方半場：聖水留著防守
             return None
+        return self._attack(f, now, hand, can, elixir, cost)
 
-        # 巨人後面補輸出
-        if self.pending_support and now >= self.pending_support[0]:
-            lane = self.pending_support[1]
-            for n in SUPPORT_ORDER:
-                if can(n):
-                    self.pending_support = None
-                    return self._go(hand[n], n, LANES[lane], BRIDGE_Y + 220, f"支援巨人 {lane}", now)
-            if now - self.pending_support[0] > 4:
-                self.pending_support = None
-
-        # 守住後反攻：防守部隊還在場上，巨人跟上去
-        if self.counter and now - self.counter[0] < self.COUNTER_WINDOW and f.elixir >= 6 and can("giant"):
-            lane = self.counter[1]
-            self.counter = None
-            return self._giant(hand, lane, now, "守住後反攻")
-
-        need = 6 if double else 8
-        if f.elixir < need:
+    def _defend(self, f, now, hand, can) -> Play | None:
+        # 成群小兵：快過河就用箭雨（法術哪裡都能放），沒有箭雨、4 隻以上用火球
+        coming = [e for e in f.enemies if e[1] > RIVER_Y - 160]
+        for cx0, cy0 in sorted(coming, key=lambda e: -e[1]):
+            grp = [e for e in coming if abs(e[0] - cx0) < 200 and abs(e[1] - cy0) < 220]
+            spell = "arrows" if len(grp) >= 3 and can("arrows") else "fireball" if len(grp) >= 4 and can("fireball") else None
+            if spell:
+                cx = int(np.mean([e[0] for e in grp])); cy = int(np.mean([e[1] for e in grp])) + 40
+                ln = "left" if cx < 540 else "right"
+                self.wave_defenders[ln] = self.wave_defenders.get(ln, 0) + 1
+                return self._go(hand[spell], spell, cx, cy, f"{'箭雨' if spell == 'arrows' else '火球'}清 {len(grp)} 隻", now)
+            break
+        threats = [e for e in f.enemies if e[1] > RIVER_Y - 20]
+        for lane in ("left", "right"):
+            mine = [e for e in threats if (e[0] < 540) == (lane == "left")]
+            if mine:
+                self.last_threat[lane] = now
+            elif now - self.last_threat.get(lane, -99) > self.WAVE_RESET:
+                self.wave_defenders[lane] = 0
+        if not threats:
             return None
-        if can("giant"):
-            self.lane = "left" if self.lane == "right" else "right"
-            return self._giant(hand, self.lane, now, "巨人推進")
-        if f.elixir >= 9.5:
-            if can("fireball"):
-                x, y = ENEMY_TOWER[self.lane]
-                return self._go(hand["fireball"], "fireball", x, y, "聖水滿：火球補塔", now)
-            cheap = sorted((n for n in hand if CARDS.get(n, {}).get("role") in ("melee", "ranged", "air") and can(n)), key=cost)
-            if cheap:
-                n = cheap[0]
-                return self._go(hand[n], n, LANES[self.lane], OWN_BACK_Y, "聖水滿：後方循環", now)
+        tx, ty = max(threats, key=lambda e: e[1])
+        lane = "left" if tx < 540 else "right"
+        near = [e for e in threats if abs(e[0] - tx) < 240 and abs(e[1] - ty) < 280]
+        n_def = self.wave_defenders[lane]
+        need_more = n_def == 0 or len(near) > 2 * n_def or (ty > 1300 and n_def < 3)
+        if not need_more or now - self.last_defend.get(lane, -99) < self.DEFEND_CD:
+            return None
+        order = (["mini_pekka", "knight", "minions", "musketeer", "archers"] if len(near) <= 2
+                 else ["musketeer", "archers", "knight", "minions", "mini_pekka"])
+        if n_def >= 1:                                  # 已經有人擋：補輸出
+            order = ["musketeer", "archers", "minions", "mini_pekka", "knight"]
+        elif len(near) == 1 and "mini_pekka" in hand and not can("mini_pekka") and ty < 1250:
+            return None                                 # 單一大隻（例如巨人）：等迷你皮卡，比騎士有效
+        to_mid = 60 if lane == "left" else -60          # 往場中間拉
+        for n in order:
+            if not can(n):
+                continue
+            if CARDS[n]["role"] in ("ranged", "air"):
+                x = LANES[lane] + to_mid
+                y = int(np.clip(ty + 380, 1300, 1560))
+            else:
+                x = int(np.clip(tx + to_mid, 120, 960))
+                y = int(np.clip(ty + 200, RIVER_Y + 140, 1420))
+            x, y = self._spread(x, y, now)
+            self.last_defend[lane] = now
+            self.wave_defenders[lane] = n_def + 1
+            self.counter = (now, lane)
+            return self._go(hand[n], n, x, y, f"防守 {lane}（敵 {len(near)}）", now)
         return None
 
-    def _giant(self, hand, lane, now, why) -> Play:
-        self.lane = lane
-        self.pending_support = (now + 2.5, lane)
-        return self._go(hand["giant"], "giant", LANES[lane], BRIDGE_Y, f"{why} {lane}", now)
+    def _attack(self, f, now, hand, can, elixir, cost) -> Play | None:
+        # 排好的支援（跟在巨人後面）
+        for i, (t, lane, y, order) in enumerate(self.supports):
+            if now >= t:
+                for n in order:
+                    if can(n):
+                        del self.supports[i]
+                        x, y2 = self._spread(LANES[lane], y, now)
+                        return self._go(hand[n], n, x, y2, f"支援巨人 {lane}", now)
+                if now - t > 4:
+                    del self.supports[i]
+                break
+        double = self.double_elixir()
+        # 守住後反攻：巨人放在防守部隊前面
+        if self.counter and now - self.counter[0] < self.COUNTER_WINDOW and elixir >= 5 and can("giant"):
+            lane = self.counter[1]
+            self.counter = None
+            return self._giant(hand, lane, now, "守住後反攻", x=LANES[lane], y=BRIDGE_Y + 120, support_y=1400, support_dt=0.8)
+        lane = self.push_lane()
+        # 對方塔倒了：直接打國王塔
+        if lane in self.enemy_down:
+            px = 420 if lane == "left" else 660
+            for n in ("mini_pekka", "knight", "archers", "musketeer", "minions"):
+                if can(n) and elixir >= cost(n) + 2:
+                    return self._go(hand[n], n, px, self.POCKET_Y, f"打國王塔 {lane}", now)
+        need = 7 if double else 9
+        if elixir >= need and can("giant"):            # 巨人放在國王塔後方（偏推進那一路），慢慢走、讓支援跟上
+            return self._giant(hand, lane, now, "巨人推進", x=KING_BACK_X[lane], y=OWN_BACK_Y,
+                               support_y=OWN_BACK_Y, support_dt=3.0)
+        if can("fireball"):
+            x, y, hit = self.fireball_target(lane, f.enemies)
+            if (self.elapsed() > 120 and elixir >= 6) or elixir >= 9.5 or (hit >= 2 and elixir >= 6):
+                return self._go(hand["fireball"], "fireball", x, y, f"火球打塔（連帶 {hit} 隻）", now)
+        if elixir >= 9.5:
+            cheap = sorted((n for n in hand if CARDS.get(n, {}).get("role") in ("melee", "ranged", "air") and can(n)), key=cost)
+            if cheap:
+                return self._go(hand[cheap[0]], cheap[0], LANES[lane], OWN_BACK_Y, "聖水滿：後方循環", now)
+        return None
+
+    def fireball_target(self, lane, enemies) -> tuple[int, int, int]:
+        """火球落點：塔＋塔旁的敵人一起砸（塔一定要在爆炸範圍內）。回傳 (x, y, 連帶打到幾隻)。"""
+        tx, ty = ENEMY_TOWER[lane] if lane not in self.enemy_down else ENEMY_KING
+        near = [e for e in enemies if np.hypot(e[0] - tx, e[1] - ty) < FIREBALL_R * 2]
+        if not near:
+            return tx, ty, 0
+        cx = (tx + sum(e[0] for e in near)) / (len(near) + 1)
+        cy = (ty + sum(e[1] for e in near)) / (len(near) + 1)
+        d = np.hypot(cx - tx, cy - ty)
+        if d > FIREBALL_R * 0.7:                        # 往塔拉回來，塔留在範圍內
+            k = FIREBALL_R * 0.7 / d
+            cx, cy = tx + (cx - tx) * k, ty + (cy - ty) * k
+        hit = sum(1 for e in near if np.hypot(e[0] - cx, e[1] - cy) <= FIREBALL_R)
+        return int(cx), int(cy), hit
+
+    def _spread(self, x, y, now) -> tuple[int, int]:
+        """小單位不要擠在一起（容易被一顆法術清掉）：避開最近 5 秒放過的位置。"""
+        recent = [(px, py) for t, px, py in self.placed if now - t < 5]
+        for dx in (0, 130, -130, 220, -220):
+            nx = int(np.clip(x + dx, 120, 960))
+            if all(np.hypot(nx - px, y - py) >= SPREAD_MIN for px, py in recent):
+                return nx, y
+        return int(x), int(y)
+
+    def _giant(self, hand, lane, now, why, x, y, support_y, support_dt) -> Play:
+        self.supports = [(now + support_dt, lane, support_y, ("musketeer", "archers", "mini_pekka", "minions", "knight")),
+                         (now + support_dt + 5.0, lane, BRIDGE_Y + 160, ("mini_pekka", "minions", "archers", "musketeer"))]
+        return self._go(hand["giant"], "giant", x, y, f"{why} {lane}", now)
 
     def _go(self, slot, card, x, y, why, now) -> Play:
         self.last_play = now
+        self.recent.append((now, CARDS.get(card, {}).get("cost", 0)))
+        if CARDS.get(card, {}).get("role") not in ("spell", "swarm_spell"):
+            self.placed.append((now, int(x), int(y)))
         return Play(slot, card, int(x), int(y), why)
 
 
@@ -308,14 +446,32 @@ def ui_match(img, tpl: np.ndarray, box) -> float:
     return float(np.abs(c - tpl).mean())
 
 
+def load_card_templates(path: Path) -> dict[str, np.ndarray]:
+    """讀卡牌範本，一律回傳 RGB（和 Nemu.capture 一樣）。
+
+    範本檔裡有 "_rgb" 標記才是 RGB；舊檔是從錄影（OpenCV 讀出來是 BGR）做的，沒有標記，要反轉通道。
+    曾經因為混用 BGR 範本，把迷你皮卡認成巨人、火球認成迷你皮卡。
+    """
+    path = Path(path)
+    if not path.exists():
+        return {}
+    z = np.load(path)
+    rgb = "_rgb" in z.files
+    return {k: (z[k] if rgb else z[k][..., ::-1]).copy() for k in z.files if not k.startswith("_")}
+
+
+def save_card_templates(path: Path, templates: dict[str, np.ndarray]) -> None:
+    """存 RGB 卡牌範本（加上 "_rgb" 標記）。"""
+    np.savez(path, _rgb=np.array(1), **templates)
+
+
 class ClashRunner:
     UI_TOL = 28.0
 
     def __init__(self, capture, touch, log=print, templates_dir: Path = TEMPLATE_DIR, sleep=time.sleep):
         self.capture, self.touch, self.log, self.sleep = capture, touch, log, sleep
         d = Path(templates_dir)
-        cards = np.load(d / CARD_TEMPLATES) if (d / CARD_TEMPLATES).exists() else {}
-        self.vision = Vision({k: cards[k] for k in cards})
+        self.vision = Vision(load_card_templates(d / CARD_TEMPLATES))
         ui = np.load(d / UI_TEMPLATES) if (d / UI_TEMPLATES).exists() else {}
         self.ui = {k: ui[k] for k in ui}
         self.strategy = Strategy()
@@ -348,6 +504,7 @@ class ClashRunner:
         t0 = time.monotonic()
         seen_battle = False
         plays: list[dict] = []
+        pending: list[dict] = []
         result = None
         out_since = None
         while time.monotonic() - t0 < max_s:
@@ -357,21 +514,22 @@ class ClashRunner:
                 self.touch.tap(540, 1500); self.sleep(0.6); continue
             if f.in_battle:
                 seen_battle, out_since = True, None
+                now = time.monotonic()
+                # 確認上一張有沒有出成（聖水條約慢半拍）：不阻塞，下一輪再看
+                for pv in [x for x in pending if x["rec"]["ok"] is None]:
+                    if f.elixir <= pv["before"] - pv["cost"] * 0.5:
+                        pv["rec"]["ok"] = True
+                    elif now > pv["deadline"]:
+                        pv["rec"]["ok"] = False
+                        self.log(f"  ⚠ 沒出成（聖水沒扣）：{pv['rec']['card']} @ {pv['rec']['t']}s")
                 p = st.decide(f)
                 if p:
-                    self.touch.swipe(SLOTS[p.slot], CARD_Y, p.x, p.y, 280, hold_ms=150)
-                    # 聖水條約半秒後才更新：看兩次，扣了至少半張卡的費用就算出成
-                    cost = CARDS.get(p.card, {}).get("cost", 0)
-                    ok = False
-                    for wait in (0.35, 0.55):
-                        self.sleep(wait)
-                        after = self.vision.frame(self.capture())
-                        if (not after.in_battle) or after.elixir <= f.elixir - cost * 0.5:
-                            ok = True
-                            break
-                    plays.append(dict(t=round(time.monotonic() - t0, 1), card=p.card, x=p.x, y=p.y, why=p.why,
-                                      elixir=f.elixir, ok=ok))
-                    self.log(f"{p.why}：{p.card} → ({p.x},{p.y})  聖水 {f.elixir}" + ("" if ok else "  ⚠ 沒出成（聖水沒扣）"))
+                    self.touch.swipe(SLOTS[p.slot], CARD_Y, p.x, p.y, 180, hold_ms=150)
+                    rec = dict(t=round(now - t0, 1), card=p.card, x=p.x, y=p.y, why=p.why, elixir=f.elixir, ok=None)
+                    plays.append(rec)
+                    pending.append(dict(rec=rec, before=f.elixir, cost=CARDS.get(p.card, {}).get("cost", 0),
+                                        deadline=now + 1.4))
+                    self.log(f"{p.why}：{p.card} → ({p.x},{p.y})  聖水 {f.elixir}")
                 self.sleep(0.12)
                 continue
             if seen_battle:
@@ -383,6 +541,9 @@ class ClashRunner:
                 if time.monotonic() - out_since > 25:
                     break
             self.sleep(0.4)
+        for p in plays:
+            if p["ok"] is None:                   # 對戰結束前最後幾張：結束就算出成
+                p["ok"] = True
         failed = sum(1 for p in plays if not p["ok"])
         return dict(result=result, seconds=round(time.monotonic() - t0), plays=plays, failed_plays=failed,
                     battle_seen=seen_battle)
@@ -431,6 +592,7 @@ def main(argv=None) -> int:
     ap.add_argument("--calibrate", action="store_true", help="在大廳截取 UI 範本後結束")
     ap.add_argument("--label", default="")
     ap.add_argument("--no-token-log", action="store_true")
+    ap.add_argument("--no-review", dest="review", action="store_false", help="打完不做錄影檢討")
     ap.add_argument("--no-playbook", dest="update_playbook", action="store_false",
                     help="不把戰績寫進 playbooks/clash_royale.md")
     a = ap.parse_args(argv)
@@ -489,6 +651,12 @@ def main(argv=None) -> int:
         if not r["battle_seen"]:
             break
     (out / "summary.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    if results and a.record and a.review:          # 賽後錄影檢討：塔損、防守反應、推進效果
+        from .review import review_folder
+        try:
+            review_folder(out, update_playbook=a.update_playbook, log=log)
+        except Exception as e:                      # 檢討失敗不影響對戰結果
+            log(f"錄影檢討失敗：{e}")
     if results and a.update_playbook:              # 戰績寫回給 AI 的攻略 prompt
         from .. import playbook
         try:
