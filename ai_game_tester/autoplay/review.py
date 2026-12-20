@@ -4,6 +4,7 @@
 - 塔血量：血條長度（我方藍色、對方紅色）→ 每座塔什麼時候掉了多少血
 - 敵方進攻波次：敵人（紅色等級標記）過河 → 我方第一張防守牌的反應時間、這一波讓塔掉了多少血
 - 我方進攻：巨人推進後 20 秒內對方塔掉了多少血；支援是不是太晚、離巨人太遠
+- 法術空招：箭雨／火球落地那一刻，爆炸範圍內有沒有敵人
 
 用法：
     python -m ai_game_tester.autoplay.review results/autoplay/clash_xxx
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .clash import ENEMY_BARS, OWN_BARS, RIVER_Y, Vision, bar_frac, crop
+from .clash import ENEMY_BARS, OWN_BARS, PLAY_LAG, RIVER_Y, SPELL_FROM, SPELL_R, SPELL_SPEED, Vision, bar_frac, crop
 
 STEP_S = 0.5            # 取樣間隔
 WAVE_GAP_S = 4.0        # 同一路敵人消失超過這麼久＝下一波
@@ -142,6 +143,8 @@ def analyze(video: Path, plays: list[dict], samples: list[dict] | None = None) -
         pushes.append(dict(t=g["t"], lane=lane, y=g["y"], why=g["why"], support=[(p["card"], round(p["t"] - g["t"], 1), p["y"]) for p in sup],
                            enemy_tower_damage=round(dmg, 3)))
 
+    spells = spell_hits(samples, plays)
+
     lat = [w["first_defense_s"] for w in wv if w["first_defense_s"] is not None]
     final_own = {k: round(v[-1], 3) if v else None for k, v in own.items()}
     final_en = {k: round(v[-1], 3) if v else None for k, v in enemy.items()}
@@ -154,7 +157,27 @@ def analyze(video: Path, plays: list[dict], samples: list[dict] | None = None) -
         waves=wv, undefended_waves=sum(1 for w in wv if w["first_defense_s"] is None and w["tower_damage"] > 0),
         defense_latency_avg=round(float(np.mean(lat)), 1) if lat else None,
         pushes=pushes, pushes_no_damage=sum(1 for p in pushes if p["enemy_tower_damage"] < 0.03),
+        spells=spells, spell_misses=sum(1 for x in spells if x["miss"]),
     )
+
+
+def spell_hits(samples: list[dict], plays: list[dict]) -> list[dict]:
+    """每發瞄準部隊的法術：在落地時間附近（±0.5 秒）的畫面裡，範圍內有沒有敵人。純打塔的火球不算。"""
+    out = []
+    for p in plays:
+        if p["card"] not in SPELL_R or not p.get("ok", True):
+            continue
+        if p["card"] == "fireball" and "連帶 0" in p.get("why", ""):
+            continue
+        d = float(np.hypot(p["x"] - SPELL_FROM[0], p["y"] - SPELL_FROM[1]))
+        t_hit = p["t"] + PLAY_LAG + d / SPELL_SPEED[p["card"]]
+        near = [s for s in samples if -0.75 <= s["t"] - t_hit <= 0.25]    # 落地前就被打死的標記會消失：看落地前一小段
+        if not near:
+            continue
+        r = SPELL_R[p["card"]]
+        hit = max(sum(1 for e in s["foes"] if np.hypot(e[0] - p["x"], e[1] - p["y"]) <= r) for s in near)
+        out.append(dict(t=p["t"], card=p["card"], x=p["x"], y=p["y"], hit=hit, miss=hit == 0))
+    return out
 
 
 def lessons(rv: dict) -> list[str]:
@@ -175,6 +198,8 @@ def lessons(rv: dict) -> list[str]:
     lone = [p for p in rv["pushes"] if not p["support"]]
     if lone:
         out.append(f"{len(lone)} 次巨人推進沒有任何支援跟上。")
+    if rv.get("spell_misses"):
+        out.append(f"{rv['spell_misses']}/{len(rv['spells'])} 發法術空招（落地時範圍內沒有敵人）：要更早預判敵人走向，或等敵人聚在一起再丟。")
     if rv["own_damage_total"] == 0:
         out.append("我方塔完全沒有受傷。")
     return out
@@ -186,7 +211,8 @@ def to_markdown(name: str, rv: dict, ls: list[str]) -> str:
          f"- 我方塔剩餘：左 {pct(rv['own_tower_hp']['left'])}、右 {pct(rv['own_tower_hp']['right'])}；"
          f"對方塔剩餘：左 {pct(rv['enemy_tower_hp']['left'])}、右 {pct(rv['enemy_tower_hp']['right'])}",
          f"- 敵方進攻 {len(rv['waves'])} 波，平均防守反應 {rv['defense_latency_avg']} 秒，沒派兵就讓塔受傷的 {rv['undefended_waves']} 波",
-         f"- 巨人推進 {len(rv['pushes'])} 次，沒打到塔的 {rv['pushes_no_damage']} 次", ""]
+         f"- 巨人推進 {len(rv['pushes'])} 次，沒打到塔的 {rv['pushes_no_damage']} 次",
+         f"- 法術 {len(rv.get('spells', []))} 發，空招 {rv.get('spell_misses', 0)} 發", ""]
     L += [f"- **{x}**" for x in ls]
     L += ["", "| 波次開始 | 路 | 最多敵人 | 防守反應（秒） | 防守牌 | 塔掉血 |", "|---|---|---|---|---|---|"]
     for w in rv["waves"]:
@@ -219,7 +245,8 @@ def review_folder(folder: Path, update_playbook: bool = True, log=print) -> list
         zero = sum(1 for r in reports if r["own_damage_total"] == 0)
         head = (f"{folder.name}（{n} 場）：我方塔平均損失 {avg('own_damage_total'):.0%}（滿分 0%），"
                 f"塔完全沒受傷 {zero}/{n} 場；平均防守反應 {avg('defense_latency_avg'):.1f} 秒；"
-                f"巨人推進沒打到塔 {sum(r['pushes_no_damage'] for r in reports)}/{sum(len(r['pushes']) for r in reports)} 次。")
+                f"巨人推進沒打到塔 {sum(r['pushes_no_damage'] for r in reports)}/{sum(len(r['pushes']) for r in reports)} 次；"
+                f"法術空招 {sum(r.get('spell_misses', 0) for r in reports)}/{sum(len(r.get('spells', [])) for r in reports)} 發。")
         body = [head] + sorted({x for r in reports for x in r["lessons"]})
         playbook.set_block("clash_royale", "REVIEW", "\n".join(f"- {x}" for x in body))
     return reports

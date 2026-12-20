@@ -26,6 +26,11 @@ class TestStrategy(unittest.TestCase):
         self.clk = Clock()
         self.s = Strategy(clock=self.clk)
 
+    def warm(self):
+        """跳過開場觀察期（前 15 秒不推）。"""
+        self.step(frame(elixir=0, hand=(None,) * 4))
+        self.clk.t += 20
+
     def step(self, f, dt=1.0):
         self.clk.t += dt
         return self.s.decide(f)
@@ -58,9 +63,14 @@ class TestStrategy(unittest.TestCase):
         p = self.step(frame(elixir=7, hand=("archers", "giant", "arrows", "musketeer"), enemies=[(860, 1150)]), dt=0.6)
         self.assertIn(p.card, ("archers", "musketeer"))
 
+    def test_no_push_during_opening(self):
+        p = self.step(frame(elixir=9.9, hand=("giant", "knight", "arrows", "musketeer")))
+        self.assertNotEqual(getattr(p, "card", None), "giant")       # 聖水滿頂多後方循環一張便宜的
+
     def test_waits_for_full_elixir_then_pushes_from_behind_king_tower(self):
-        self.assertIsNone(self.step(frame(elixir=8)))
-        g = self.step(frame(elixir=9.1))
+        self.warm()
+        self.assertIsNone(self.step(frame(elixir=9.1)))
+        g = self.step(frame(elixir=9.9))
         self.assertEqual(g.card, "giant")
         self.assertEqual(g.y, clash.OWN_BACK_Y)               # 國王塔後方，慢慢走
         self.assertNotEqual(g.x, 540)                          # 正後方被塔擋住
@@ -68,11 +78,26 @@ class TestStrategy(unittest.TestCase):
         self.assertEqual(p.card, "musketeer")                  # 支援跟上
         self.assertIn("支援", p.why)
 
+    def test_support_waits_for_elixir_instead_of_being_dropped(self):
+        self.warm()
+        self.assertEqual(self.step(frame(elixir=9.9)).card, "giant")
+        hand = ("knight", None, "arrows", "musketeer")
+        self.assertIsNone(self.step(frame(elixir=2.0, hand=hand), dt=3.2))     # 聖水不夠，先等
+        p = self.step(frame(elixir=4.2, hand=hand), dt=3.0)                    # 6 秒後才夠：還是要支援
+        self.assertEqual(p.card, "musketeer")
+        self.assertIn("支援", p.why)
+
+    def test_lone_enemy_deep_in_our_side_is_not_left_waiting(self):
+        f = Frame(in_battle=True, elixir=3.5, hand=[("knight", True), ("mini_pekka", False), ("arrows", True), ("giant", False)],
+                  enemies=[(220, 1200)])
+        self.assertEqual(self.step(f).card, "knight")          # 已經走深了：先擋，不等迷你皮卡
+
     def test_keeps_pushing_weakest_lane(self):
-        f = frame(elixir=9.5); f.enemy_hp = {"left": 1.0, "right": 0.6}
+        self.warm()
+        f = frame(elixir=9.9); f.enemy_hp = {"left": 1.0, "right": 0.6}
         self.assertEqual(self.step(f).x, clash.KING_BACK_X["right"])
         self.s.supports.clear()
-        f2 = frame(elixir=9.5); f2.enemy_hp = {"left": 1.0, "right": 0.6}
+        f2 = frame(elixir=9.9); f2.enemy_hp = {"left": 1.0, "right": 0.6}
         self.assertEqual(self.step(f2, dt=10).x, clash.KING_BACK_X["right"])   # 不換路
 
     def test_arrows_hit_swarm_before_it_crosses(self):
@@ -114,10 +139,106 @@ class TestStrategy(unittest.TestCase):
     def test_counter_push_after_defence(self):
         d = self.step(frame(elixir=9, enemies=[(860, 1150)]))
         self.assertEqual(d.card, "knight")
-        p = self.step(frame(elixir=5.5), dt=3.0)
+        self.assertIsNone(self.step(frame(elixir=5.5), dt=2.0))     # 放了巨人就沒錢防守：等
+        p = self.step(frame(elixir=6.1), dt=1.0)
         self.assertEqual(p.card, "giant")
         self.assertEqual(p.x, clash.LANES["right"])
         self.assertIn("反攻", p.why)
+
+    # --- 聖水規劃
+    def test_defence_stops_when_wave_budget_is_spent(self):
+        hand = ("musketeer", "archers", "knight", "giant")
+        foes = [(120, 1150), (200, 1100), (280, 1150), (330, 1100), (360, 1160)]   # 5 隻 ≈ 5 聖水
+        self.assertEqual(self.step(frame(elixir=10, hand=hand, enemies=foes)).card, "musketeer")
+        self.assertIsNotNone(self.step(frame(elixir=10, hand=hand, enemies=foes), dt=1.0))          # 第二張補輸出
+        self.assertIsNone(self.step(frame(elixir=10, hand=hand, enemies=foes), dt=1.0))   # 已花 8 ≥ 5+1：留錢反攻
+        deep = [(x, y + 250) for x, y in foes]                                          # 快打到塔：不管預算
+        self.assertIsNotNone(self.step(frame(elixir=10, hand=hand, enemies=deep), dt=1.0))
+
+    def test_fireball_keeps_defence_reserve(self):
+        f = frame(elixir=6.5, hand=("fireball", "knight", "arrows", "musketeer"),
+                  enemies=[(260, 640), (300, 600)])                                     # 塔邊 2 隻
+        self.assertIsNone(self.step(f))                                                 # 丟了只剩 2.5 < 3
+        f.elixir = 7.2
+        self.assertEqual(self.step(f).card, "fireball")
+
+    def test_push_keeps_elixir_for_support(self):
+        self.warm()
+        self.assertEqual(self.step(frame(elixir=9.9, hand=("giant", "fireball", "knight", "musketeer"))).card, "giant")
+        f = frame(elixir=9.6, hand=("knight", "fireball", "arrows", "musketeer"))
+        p = self.step(f, dt=1.0)
+        self.assertNotEqual(getattr(p, "card", None), "fireball")                       # 支援的錢不拿去丟火球
+
+    # --- 法術預判與空招
+    def test_arrows_lead_moving_swarm(self):
+        grp = [(220, 900), (250, 930), (200, 950)]
+        self.step(frame(elixir=2, enemies=grp), dt=0.5)
+        moved = [(x, y + 50) for x, y in grp]                       # 0.5 秒往下走 50 px ＝ 100 px/s
+        p = self.step(frame(elixir=5, enemies=moved), dt=0.5)
+        self.assertEqual(p.card, "arrows")
+        self.assertGreater(p.y, np.mean([y for _, y in moved]) + 40)   # 落點在敵人前方
+
+    def test_missed_spell_is_detected_and_lead_is_increased(self):
+        grp = [(220, 900), (250, 930), (200, 950)]
+        self.step(frame(elixir=2, enemies=grp), dt=0.5)
+        moved = [(x, y + 50) for x, y in grp]
+        p = self.step(frame(elixir=5, enemies=moved), dt=0.5)
+        before = self.s.tuning["arrows"]["lead_adj"]
+        far = [(x, p.y + 400) for x, _ in grp]                       # 落地時敵人已經跑過落點
+        self.step(frame(elixir=2, enemies=far), dt=1.5)
+        self.assertTrue(self.s.spell_log and self.s.spell_log[-1]["miss"])
+        self.assertGreater(self.s.tuning["arrows"]["lead_adj"], before)
+        self.assertTrue(any("空招" in n for n in self.s.notes))
+
+    def test_spell_on_vanished_target_raises_threshold(self):
+        p = self.step(frame(elixir=5, enemies=[(220, 900), (250, 930), (200, 950)]))
+        self.assertEqual(p.card, "arrows")
+        self.step(frame(elixir=2, enemies=[]), dt=1.5)
+        self.assertTrue(self.s.spell_log[-1]["miss"])
+        self.assertEqual(self.s.tuning["arrows"]["min_group"], 4)
+        self.s.reset()
+        self.assertEqual(self.s.tuning["arrows"]["min_group"], 4)    # 下一場沿用
+
+    def test_second_support_keeps_defence_reserve(self):
+        self.warm()
+        self.assertEqual(self.step(frame(elixir=9.9)).card, "giant")
+        hand = ("knight", None, "minions", "musketeer")
+        self.assertEqual(self.step(frame(elixir=4.5, hand=hand), dt=3.2).card, "musketeer")   # 第一張一定跟
+        self.assertIsNone(self.step(frame(elixir=4.0, hand=("knight", None, "minions", None)), dt=5.5))   # 出了只剩 1：不跟
+
+    def test_spell_target_killed_before_impact_is_a_hit(self):
+        grp = [(220, 1100), (250, 1130), (200, 1150)]
+        p = self.step(frame(elixir=5, enemies=grp))
+        self.assertEqual(p.card, "arrows")
+        impact = self.s.spell_checks[0]["impact"]
+        self.clk.t = impact - 0.3
+        self.s.decide(frame(elixir=2, enemies=grp))               # 落地前還看得到
+        self.clk.t = impact + 0.2
+        self.s.decide(frame(elixir=2, enemies=[]))                # 落地後被打死、標記消失
+        self.assertFalse(self.s.spell_log[-1]["miss"])
+
+    def test_finishes_low_tower_with_fireball(self):
+        f = frame(elixir=4.2, hand=("fireball", "knight", "arrows", "musketeer"), enemies=[(220, 1150)])
+        f.enemy_hp = {"left": 1.0, "right": 0.07}
+        p = self.step(f)
+        self.assertEqual(p.card, "fireball")                        # 補刀優先，就算有敵人、預算不夠
+        self.assertEqual((p.x, p.y), clash.ENEMY_TOWER["right"])
+        s2 = Strategy(clock=self.clk)
+        f2 = frame(elixir=4.2, hand=("fireball", "knight", "arrows", "musketeer"), enemies=[(220, 1400)])
+        f2.enemy_hp = {"left": 1.0, "right": 0.07}
+        self.assertEqual(s2.decide(f2).card, "knight")              # 敵人快打到我方塔：先防守
+
+    def test_no_counter_push_when_big_wave_is_about_to_cross(self):
+        self.assertEqual(self.step(frame(elixir=9, enemies=[(860, 1150)])).card, "knight")
+        wave = [(820, 800), (860, 780), (900, 820)]                 # 對方半場、快過河
+        p = self.step(frame(elixir=8, hand=("giant", "knight", "fireball", "musketeer"), enemies=wave), dt=2.0)
+        self.assertNotEqual(getattr(p, "card", None), "giant")
+
+    def test_hit_spell_is_not_a_miss(self):
+        grp = [(220, 1100), (250, 1130), (200, 1150)]
+        self.step(frame(elixir=5, enemies=grp))
+        self.step(frame(elixir=2, enemies=grp), dt=1.5)
+        self.assertFalse(self.s.spell_log[-1]["miss"])
 
     def test_double_elixir_pushes_earlier(self):
         self.step(frame(elixir=0, hand=(None,) * 4))

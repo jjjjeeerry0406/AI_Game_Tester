@@ -38,6 +38,15 @@ class ReviewTest(unittest.TestCase):
         rv = R.analyze(None, [], samples=s)
         self.assertEqual(rv["own_tower_hp"]["left"], 1.0)
 
+    def test_spell_miss_is_counted(self):
+        plays = [dict(t=6.0, card="arrows", x=220, y=1150, why="箭雨清 3 隻", ok=True),    # 敵人在 → 打中
+                 dict(t=14.0, card="arrows", x=220, y=1150, why="箭雨清 3 隻", ok=True),   # 敵人已不在 → 空招
+                 dict(t=15.0, card="fireball", x=220, y=520, why="火球打塔（連帶 0 隻）", ok=True)]   # 純打塔不算
+        rv = R.analyze(None, plays, samples=samples())
+        self.assertEqual(len(rv["spells"]), 2)
+        self.assertEqual(rv["spell_misses"], 1)
+        self.assertTrue(any("空招" in x for x in R.lessons(rv)))
+
 
 if __name__ == "__main__":
     unittest.main()

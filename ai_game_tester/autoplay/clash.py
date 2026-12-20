@@ -43,6 +43,16 @@ ENEMY_TOWER = {"left": (220, 520), "right": (860, 520)}
 TEMPLATE_DIR = config.CACHE_DIR / "autoplay" if hasattr(config, "CACHE_DIR") else Path("cache/autoplay")
 CARD_TEMPLATES = "clash_card_templates.npz"
 UI_TEMPLATES = "clash_ui_templates.npz"
+TUNING_FILE = "clash_tuning.json"     # 法術空招後自動調整的參數，下一場沿用
+
+# 法術：爆炸半徑、飛行速度（從國王塔飛出去，px/秒）；出牌到法術生效還有拖曳延遲
+SPELL_R = {"arrows": 240, "fireball": FIREBALL_R}
+SPELL_SPEED = {"arrows": 1500.0, "fireball": 1000.0}
+SPELL_FROM = (540, 1560)
+PLAY_LAG = 0.35
+MAX_SPEED = 150.0           # 敵人移動速度上限（px/秒），超過視為追蹤配錯
+DEFAULT_TUNING = {"arrows": {"lead_adj": 0.0, "min_group": 3},
+                  "fireball": {"lead_adj": 0.0, "min_group": 4}}
 
 # 卡牌資料：聖水、角色。角色決定什麼時候出、放哪裡。
 CARDS = {
@@ -234,20 +244,40 @@ class Strategy:
     6. 對方某路塔倒了：那一路的對方半場也能放，近戰／弓箭手直接放到國王塔前。
     7. 聖水快滿又沒有巨人：最便宜的部隊放在推進那一路的後場；最後 60 秒火球直接打塔。
     """
-    DEFEND_CD = 1.2
+    DEFEND_CD = 0.9
+    SUPPORT_TTL = 8.0           # 支援排程等聖水最多等多久（巨人走到橋約 8 秒）
+    MP_WAIT_Y = 1150            # 單一大隻還沒走到這裡才等迷你皮卡，再深就先放別的擋
+    # 聖水規劃：進攻要留防守的錢，防守不要把反攻的錢花光
+    DEF_RESERVE = 3.0           # 進攻／循環出牌後至少還剩這麼多（夠放一張騎士／弓箭手擋下一波）
+    DEF_RESERVE_DOUBLE = 2.0    # 雙倍聖水回得快，留少一點
+    COUNTER_RESERVE = 1.0       # 反攻巨人放下去後至少還剩這麼多（防守部隊還活著，可以少留）
+    OPENING_S = 15.0            # 開場先看對方出什麼，不先推（v3.3 錄影：開場推進後沒錢防守）
+    PUSH_FULL = 9.8             # 單倍聖水時，滿了才從後方推（巨人 5＋支援 4，還留得出防守）
+    DANGER_Y = 1300             # 敵人走到這裡（快打到塔）就不管預算，全力防守
+    INCOMING_Y = RIVER_Y - 300  # 對方半場這條線以下有 3 隻以上＝大波快過河：先存聖水，不推
+    FINISH_HP = 0.12            # 對方塔血低於這個比例：火球直接補刀（不管預算）
     PLAY_GAP = 0.5
-    COUNTER_WINDOW = 6.0
+    COUNTER_WINDOW = 8.0
     WAVE_RESET = 3.0
     POCKET_Y = 760              # 對方塔倒後，該路對方半場可放的位置（國王塔前）
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, tuning: dict | None = None):
         self.clock = clock
+        self.tuning = json.loads(json.dumps(tuning or DEFAULT_TUNING))
+        for k, v in DEFAULT_TUNING.items():
+            self.tuning.setdefault(k, dict(v))
+        self.history: list[tuple[float, list]] = []                  # 最近 1.5 秒的敵人位置（算移動速度）
+        self.spell_checks: list[dict] = []                           # 等著驗證有沒有打到的法術
+        self.spell_log: list[dict] = []                              # 每發法術的結果
+        self.notes: list[str] = []                                   # 給執行層寫進 log 的訊息
+        self.hit_streak = {"arrows": 0, "fireball": 0}
         self.battle_start: float | None = None
         self.last_play = 0.0
         self.recent: list[tuple[float, int]] = []                   # (時間, 花掉的聖水)
         self.supports: list[tuple[float, str, int, tuple]] = []     # (時間, 路線, y, 卡牌順序)
         self.last_defend: dict[str, float] = {}
         self.wave_defenders: dict[str, int] = {"left": 0, "right": 0}
+        self.wave_spent: dict[str, float] = {"left": 0.0, "right": 0.0}   # 這一波已經花在防守的聖水
         self.last_threat: dict[str, float] = {}
         self.counter: tuple[float, str] | None = None
         self.enemy_hp = {"left": 1.0, "right": 1.0}
@@ -256,7 +286,7 @@ class Strategy:
         self.placed: list[tuple[float, int, int]] = []              # (時間, x, y) 我方放過的部隊
 
     def reset(self):
-        self.__init__(self.clock)
+        self.__init__(self.clock, self.tuning)
 
     def elapsed(self) -> float:
         return 0.0 if self.battle_start is None else self.clock() - self.battle_start
@@ -288,6 +318,8 @@ class Strategy:
         if self.battle_start is None:
             self.battle_start = now
         self._track_towers(f, now)
+        self.history = [(t, e) for t, e in self.history if now - t < 1.5] + [(now, list(f.enemies))]
+        self._check_spells(f, now)
         if now - self.last_play < self.PLAY_GAP:
             return None
         self.recent = [(t, c) for t, c in self.recent if now - t < 0.9]
@@ -296,24 +328,47 @@ class Strategy:
         cost = lambda n: CARDS.get(n, {}).get("cost", 10)
         can = lambda n: n in hand and cost(n) <= elixir + 0.05
 
+        if not any(e[1] > self.DANGER_Y for e in f.enemies):   # 對方塔快倒了：補刀優先（我方塔沒危險時）
+            fin = self._finish(f, now, hand, can)
+            if fin:
+                return fin
         p = self._defend(f, now, hand, can)
         if p:
             return p
         if any(e[1] > RIVER_Y - 20 for e in f.enemies):   # 敵人還在我方半場：聖水留著防守
             return None
+        if sum(1 for e in f.enemies if e[1] > self.INCOMING_Y) >= 3:   # 大波快過河：先存聖水
+            return None
         return self._attack(f, now, hand, can, elixir, cost)
+
+    def _finish(self, f, now, hand, can) -> Play | None:
+        """對方公主塔只剩一點血（v3.4 錄影：塔剩 6.8% 沒收掉，0:1 輸）：火球直接打塔。"""
+        if not can("fireball"):
+            return None
+        low = [k for k in ("left", "right") if k not in self.enemy_down and self.enemy_hp[k] <= self.FINISH_HP]
+        if not low:
+            return None
+        lane = min(low, key=lambda k: self.enemy_hp[k])
+        tx, ty = ENEMY_TOWER[lane]
+        return self._go(hand["fireball"], "fireball", tx, ty, f"火球補刀 {lane}（塔剩 {self.enemy_hp[lane]:.0%}）", now)
 
     def _defend(self, f, now, hand, can) -> Play | None:
         # 成群小兵：快過河就用箭雨（法術哪裡都能放），沒有箭雨、4 隻以上用火球
         coming = [e for e in f.enemies if e[1] > RIVER_Y - 160]
         for cx0, cy0 in sorted(coming, key=lambda e: -e[1]):
             grp = [e for e in coming if abs(e[0] - cx0) < 200 and abs(e[1] - cy0) < 220]
-            spell = "arrows" if len(grp) >= 3 and can("arrows") else "fireball" if len(grp) >= 4 and can("fireball") else None
+            mg = lambda n: self.tuning[n]["min_group"]
+            spell = ("arrows" if len(grp) >= mg("arrows") and can("arrows")
+                     else "fireball" if len(grp) >= mg("fireball") and can("fireball") else None)
             if spell:
-                cx = int(np.mean([e[0] for e in grp])); cy = int(np.mean([e[1] for e in grp])) + 40
+                (cx, cy), n_in = self.aim(spell, grp)
+                if n_in < min(mg(spell), len(grp)) - 1:      # 預判後大部分會跑出範圍：先不丟
+                    break
                 ln = "left" if cx < 540 else "right"
                 self.wave_defenders[ln] = self.wave_defenders.get(ln, 0) + 1
-                return self._go(hand[spell], spell, cx, cy, f"{'箭雨' if spell == 'arrows' else '火球'}清 {len(grp)} 隻", now)
+                self.wave_spent[ln] += CARDS[spell]["cost"]
+                return self._go(hand[spell], spell, cx, cy, f"{'箭雨' if spell == 'arrows' else '火球'}清 {len(grp)} 隻", now,
+                                expect=n_in)
             break
         threats = [e for e in f.enemies if e[1] > RIVER_Y - 20]
         for lane in ("left", "right"):
@@ -322,6 +377,7 @@ class Strategy:
                 self.last_threat[lane] = now
             elif now - self.last_threat.get(lane, -99) > self.WAVE_RESET:
                 self.wave_defenders[lane] = 0
+                self.wave_spent[lane] = 0.0
         if not threats:
             return None
         tx, ty = max(threats, key=lambda e: e[1])
@@ -331,11 +387,14 @@ class Strategy:
         need_more = n_def == 0 or len(near) > 2 * n_def or (ty > 1300 and n_def < 3)
         if not need_more or now - self.last_defend.get(lane, -99) < self.DEFEND_CD:
             return None
+        # 防守預算：這一波花的聖水不超過敵人估計值＋1（留錢反攻）；敵人快打到塔就不管預算
+        if ty < self.DANGER_Y and self.wave_spent[lane] >= self.threat_elixir(near) + 1:
+            return None
         order = (["mini_pekka", "knight", "minions", "musketeer", "archers"] if len(near) <= 2
                  else ["musketeer", "archers", "knight", "minions", "mini_pekka"])
         if n_def >= 1:                                  # 已經有人擋：補輸出
             order = ["musketeer", "archers", "minions", "mini_pekka", "knight"]
-        elif len(near) == 1 and "mini_pekka" in hand and not can("mini_pekka") and ty < 1250:
+        elif len(near) == 1 and "mini_pekka" in hand and not can("mini_pekka") and ty < self.MP_WAIT_Y:
             return None                                 # 單一大隻（例如巨人）：等迷你皮卡，比騎士有效
         to_mid = 60 if lane == "left" else -60          # 往場中間拉
         for n in order:
@@ -350,25 +409,33 @@ class Strategy:
             x, y = self._spread(x, y, now)
             self.last_defend[lane] = now
             self.wave_defenders[lane] = n_def + 1
+            self.wave_spent[lane] += CARDS[n]["cost"]
             self.counter = (now, lane)
             return self._go(hand[n], n, x, y, f"防守 {lane}（敵 {len(near)}）", now)
         return None
 
     def _attack(self, f, now, hand, can, elixir, cost) -> Play | None:
-        # 排好的支援（跟在巨人後面）
+        double = self.double_elixir()
+        reserve = self.DEF_RESERVE_DOUBLE if double else self.DEF_RESERVE
+        # 排好的支援（跟在巨人後面）：第一張一定跟，後面的要留得住防守預算
         for i, (t, lane, y, order) in enumerate(self.supports):
             if now >= t:
+                first = i == 0 and len(self.supports) == 2
                 for n in order:
-                    if can(n):
+                    if can(n) and (first or elixir - cost(n) >= reserve - 0.05):
                         del self.supports[i]
                         x, y2 = self._spread(LANES[lane], y, now)
                         return self._go(hand[n], n, x, y2, f"支援巨人 {lane}", now)
-                if now - t > 4:
+                if now - t > self.SUPPORT_TTL:
                     del self.supports[i]
                 break
-        double = self.double_elixir()
-        # 守住後反攻：巨人放在防守部隊前面
-        if self.counter and now - self.counter[0] < self.COUNTER_WINDOW and elixir >= 5 and can("giant"):
+        # 巨人推進中：先把支援的錢留著（最便宜的支援 3），其他出牌要在支援之外還留得出防守預算
+        if self.supports:
+            reserve += 3.0
+        spare = lambda n: elixir - cost(n) >= reserve - 0.05          # 出了這張還留得住預算
+        # 守住後反攻：巨人放在防守部隊前面（巨人 5 ＋ 至少留 2）
+        counter_need = cost("giant") + (self.COUNTER_RESERVE - 1 if double else self.COUNTER_RESERVE)
+        if self.counter and now - self.counter[0] < self.COUNTER_WINDOW and elixir >= counter_need and can("giant"):
             lane = self.counter[1]
             self.counter = None
             return self._giant(hand, lane, now, "守住後反攻", x=LANES[lane], y=BRIDGE_Y + 120, support_y=1400, support_dt=0.8)
@@ -377,21 +444,28 @@ class Strategy:
         if lane in self.enemy_down:
             px = 420 if lane == "left" else 660
             for n in ("mini_pekka", "knight", "archers", "musketeer", "minions"):
-                if can(n) and elixir >= cost(n) + 2:
+                if can(n) and spare(n):
                     return self._go(hand[n], n, px, self.POCKET_Y, f"打國王塔 {lane}", now)
-        need = 7 if double else 9
-        if elixir >= need and can("giant"):            # 巨人放在國王塔後方（偏推進那一路），慢慢走、讓支援跟上
+        need = 7 if double else self.PUSH_FULL
+        if elixir >= need and can("giant") and self.elapsed() >= self.OPENING_S:            # 巨人放在國王塔後方（偏推進那一路），慢慢走、讓支援跟上
             return self._giant(hand, lane, now, "巨人推進", x=KING_BACK_X[lane], y=OWN_BACK_Y,
                                support_y=OWN_BACK_Y, support_dt=3.0)
         if can("fireball"):
-            x, y, hit = self.fireball_target(lane, f.enemies)
-            if (self.elapsed() > 120 and elixir >= 6) or elixir >= 9.5 or (hit >= 2 and elixir >= 6):
-                return self._go(hand["fireball"], "fireball", x, y, f"火球打塔（連帶 {hit} 隻）", now)
+            tx, ty = ENEMY_TOWER[lane] if lane not in self.enemy_down else ENEMY_KING
+            delay = self.spell_delay("fireball", tx, ty)
+            x, y, hit = self.fireball_target(lane, self.predict(f.enemies, delay))
+            if spare("fireball") and ((self.elapsed() > 120) or elixir >= 9.5 or hit >= 2):
+                return self._go(hand["fireball"], "fireball", x, y, f"火球打塔（連帶 {hit} 隻）", now, expect=hit)
         if elixir >= 9.5:
             cheap = sorted((n for n in hand if CARDS.get(n, {}).get("role") in ("melee", "ranged", "air") and can(n)), key=cost)
             if cheap:
                 return self._go(hand[cheap[0]], cheap[0], LANES[lane], OWN_BACK_Y, "聖水滿：後方循環", now)
         return None
+
+    @staticmethod
+    def threat_elixir(near) -> float:
+        """估計這一波敵人值多少聖水：看到的單位數（紅色等級標記，大約一隻 1 聖水），至少 3、最多 9。"""
+        return float(np.clip(len(near), 3, 9))
 
     def fireball_target(self, lane, enemies) -> tuple[int, int, int]:
         """火球落點：塔＋塔旁的敵人一起砸（塔一定要在爆炸範圍內）。回傳 (x, y, 連帶打到幾隻)。"""
@@ -422,7 +496,96 @@ class Strategy:
                          (now + support_dt + 5.0, lane, BRIDGE_Y + 160, ("mini_pekka", "minions", "archers", "musketeer"))]
         return self._go(hand["giant"], "giant", x, y, f"{why} {lane}", now)
 
-    def _go(self, slot, card, x, y, why, now) -> Play:
+    # --- 法術預判與空招檢查
+    def velocity(self, x, y) -> tuple[float, float]:
+        """這個敵人的移動速度：跟約 0.5 秒前最近的點比。找不到就當靜止。"""
+        now = self.history[-1][0] if self.history else 0.0
+        old = [(t, e) for t, e in self.history if 0.3 <= now - t <= 0.9]
+        if not old:
+            return 0.0, 0.0
+        t0, pts = min(old, key=lambda h: abs(now - h[0] - 0.5))
+        if not pts:
+            return 0.0, 0.0
+        q = min(pts, key=lambda e: np.hypot(e[0] - x, e[1] - y))
+        if np.hypot(q[0] - x, q[1] - y) > 120:
+            return 0.0, 0.0
+        dt = now - t0
+        vx, vy = (x - q[0]) / dt, (y - q[1]) / dt
+        sp = np.hypot(vx, vy)
+        if sp > MAX_SPEED:
+            vx, vy = vx * MAX_SPEED / sp, vy * MAX_SPEED / sp
+        return float(vx), float(vy)
+
+    def spell_delay(self, spell, x, y) -> float:
+        """出牌到法術落地要幾秒（拖曳延遲＋從國王塔飛過去）＋空招後學到的修正。"""
+        d = np.hypot(x - SPELL_FROM[0], y - SPELL_FROM[1])
+        return max(0.1, PLAY_LAG + d / SPELL_SPEED[spell] + self.tuning[spell]["lead_adj"])
+
+    def predict(self, pts, delay) -> list[tuple[int, int]]:
+        out = []
+        for x, y in pts:
+            vx, vy = self.velocity(x, y)
+            out.append((int(x + vx * delay), int(y + vy * delay)))
+        return out
+
+    def aim(self, spell, grp) -> tuple[tuple[int, int], int]:
+        """往敵人前進的方向預判：落地時群體中心在哪。回傳 (落點, 預估打到幾隻)。"""
+        cx, cy = np.mean([e[0] for e in grp]), np.mean([e[1] for e in grp])
+        fut = self.predict(grp, self.spell_delay(spell, cx, cy))
+        fut = self.predict(grp, self.spell_delay(spell, *np.mean(fut, axis=0)))   # 用預判位置再算一次飛行時間
+        tx, ty = (int(v) for v in np.mean(fut, axis=0))
+        n_in = sum(1 for e in fut if np.hypot(e[0] - tx, e[1] - ty) <= SPELL_R[spell])
+        return (tx, ty), n_in
+
+    def _check_spells(self, f, now):
+        """法術落地那一刻看範圍內有沒有敵人；沒有＝空招 → 調整預判提前量或出手門檻。"""
+        keep = []
+        for c in self.spell_checks:
+            r = SPELL_R[c["card"]]
+            if now < c["impact"] - 0.5:
+                keep.append(c)
+                continue
+            # 落地前 0.5 秒到落地後 0.1 秒內，只要範圍內出現過敵人就算打中（被打死的標記會消失，晚看會誤判空招）
+            inside = [e for e in f.enemies if np.hypot(e[0] - c["x"], e[1] - c["y"]) <= r]
+            c["best"] = max(c.get("best", 0), len(inside))
+            if now < c["impact"] + 0.1:
+                keep.append(c)
+                continue
+            rec = dict(t=round(self.elapsed(), 1), card=c["card"], x=c["x"], y=c["y"], expect=c["expect"],
+                       hit=c["best"], miss=c["best"] == 0)
+            tun = self.tuning[c["card"]]
+            if inside:
+                self.hit_streak[c["card"]] += 1
+                if self.hit_streak[c["card"]] >= 3 and tun["min_group"] > DEFAULT_TUNING[c["card"]]["min_group"]:
+                    tun["min_group"] -= 1                          # 連續打中：門檻放回來
+                    self.hit_streak[c["card"]] = 0
+            else:
+                self.hit_streak[c["card"]] = 0
+                near = [e for e in f.enemies if np.hypot(e[0] - c["x"], e[1] - c["y"]) <= r * 3]
+                vx, vy = c["v"]
+                sp = np.hypot(vx, vy)
+                if near and sp > 10:
+                    gx, gy = np.mean(near, axis=0)
+                    along = ((gx - c["x"]) * vx + (gy - c["y"]) * vy) / sp      # 敵人跑到落點前面（正）或還沒到（負）
+                    step = float(np.clip(along / sp, -0.4, 0.4)) * 0.5
+                    tun["lead_adj"] = round(float(np.clip(tun["lead_adj"] + step, -0.8, 1.5)), 2)
+                    rec["fix"] = f"提前量 {step:+.2f}s → {tun['lead_adj']:+.2f}s"
+                elif near:
+                    rec["fix"] = "敵人在旁邊但落點偏了（敵人沒在移動）"
+                else:
+                    tun["min_group"] = min(tun["min_group"] + 1, 5)
+                    rec["fix"] = f"目標已被清掉或離開 → 出手門檻 {tun['min_group']} 隻"
+                self.notes.append(f"⚠ 空招：{c['card']} @ ({c['x']},{c['y']})，{rec['fix']}")
+            self.spell_log.append(rec)
+        self.spell_checks = keep
+
+    def _go(self, slot, card, x, y, why, now, expect: int = 0) -> Play:
+        if card in SPELL_R and expect > 0:            # 只檢查瞄準部隊的法術（純打塔不算）
+            grp = [e for e in (self.history[-1][1] if self.history else [])
+                   if np.hypot(e[0] - x, e[1] - y) <= SPELL_R[card] * 2]
+            v = np.mean([self.velocity(*e) for e in grp], axis=0) if grp else (0.0, 0.0)
+            self.spell_checks.append(dict(card=card, x=int(x), y=int(y), expect=expect,
+                                          impact=now + self.spell_delay(card, x, y), v=(float(v[0]), float(v[1]))))
         self.last_play = now
         self.recent.append((now, CARDS.get(card, {}).get("cost", 0)))
         if CARDS.get(card, {}).get("role") not in ("spell", "swarm_spell"):
@@ -474,7 +637,21 @@ class ClashRunner:
         self.vision = Vision(load_card_templates(d / CARD_TEMPLATES))
         ui = np.load(d / UI_TEMPLATES) if (d / UI_TEMPLATES).exists() else {}
         self.ui = {k: ui[k] for k in ui}
-        self.strategy = Strategy()
+        self.tuning_path = d / TUNING_FILE
+        tun = None
+        if self.tuning_path.exists():
+            try:
+                tun = json.loads(self.tuning_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                tun = None
+        self.strategy = Strategy(tuning=tun)
+
+    def save_tuning(self):
+        try:
+            self.tuning_path.parent.mkdir(parents=True, exist_ok=True)
+            self.tuning_path.write_text(json.dumps(self.strategy.tuning, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            self.log(f"法術參數存檔失敗：{e}")
 
     # --- UI
     def on_screen(self, step: str, img=None) -> bool:
@@ -523,6 +700,9 @@ class ClashRunner:
                         pv["rec"]["ok"] = False
                         self.log(f"  ⚠ 沒出成（聖水沒扣）：{pv['rec']['card']} @ {pv['rec']['t']}s")
                 p = st.decide(f)
+                for msg in st.notes:
+                    self.log(msg)
+                st.notes.clear()
                 if p:
                     self.touch.swipe(SLOTS[p.slot], CARD_Y, p.x, p.y, 180, hold_ms=150)
                     rec = dict(t=round(now - t0, 1), card=p.card, x=p.x, y=p.y, why=p.why, elixir=f.elixir, ok=None)
@@ -545,8 +725,13 @@ class ClashRunner:
             if p["ok"] is None:                   # 對戰結束前最後幾張：結束就算出成
                 p["ok"] = True
         failed = sum(1 for p in plays if not p["ok"])
+        spells = st.spell_log
+        miss = sum(1 for x in spells if x["miss"])
+        if spells:
+            self.log(f"法術 {len(spells)} 發，空招 {miss} 發；目前參數 {json.dumps(st.tuning, ensure_ascii=False)}")
+        self.save_tuning()
         return dict(result=result, seconds=round(time.monotonic() - t0), plays=plays, failed_plays=failed,
-                    battle_seen=seen_battle)
+                    battle_seen=seen_battle, spells=spells, spell_misses=miss, tuning=st.tuning)
 
 
 def calibrate(capture, touch, d: Path, log=print, sleep=time.sleep) -> bool:
