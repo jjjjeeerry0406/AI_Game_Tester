@@ -22,6 +22,9 @@ FREEZE_SECONDS = 8      # 遊戲在前景、但這麼久沒有新畫格 → 畫�
 HIGH_CPU = 90           # 遊戲行程 CPU%（以全部核心為 100%）持續偏高
 MEM_GROWTH_MB = 400     # 開場 2 分鐘之後，記憶體比基準多長這麼多 → 疑似記憶體洩漏
 BLACK_SCREEN_SECONDS = 12
+# 畫面對操作沒反應：連續 N 次操作畫面不變，而且持續這麼久（操作很快時，避免幾秒內就誤判）
+FREEZE_SAME_SCREENS = 5
+FREEZE_SECONDS = 15
 
 
 def ensure_dirs() -> None:

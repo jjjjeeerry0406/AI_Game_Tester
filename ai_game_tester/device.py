@@ -80,9 +80,14 @@ class Device:
         def small(img):
             return np.asarray(img.convert("L").resize((64, 64)), np.float32)
 
-        for _ in range(3):
+        # adb 截圖要半秒，畫面變化快時（例如對戰中）DLL 只抓一張常會對不上：
+        # 在 adb 截圖前後各抓一張，adb 的畫面跟其中一張夠像就算同一台
+        diff = 999.0
+        for _ in range(4):
+            before = small(Image.fromarray(n.capture()))
             ref = small(Image.open(io.BytesIO(self._adb_screenshot())))
-            diff = float(np.abs(small(Image.fromarray(n.capture())) - ref).mean())
+            after = small(Image.fromarray(n.capture()))
+            diff = min(float(np.abs(before - ref).mean()), float(np.abs(after - ref).mean()))
             if diff < 20:
                 return
         raise RuntimeError(f"DLL 畫面與 adb 畫面不一致（差異 {diff:.0f}），可能連到別台")
@@ -205,6 +210,17 @@ class Device:
             return
         cmd = f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}"
         self.shell(cmd + " &" if background else cmd)
+
+    def drag(self, x1, y1, x2, y2, ms: int = 300, hold_ms: int = 150) -> None:
+        """拖曳並在終點停 hold_ms 再放開（拖卡牌、拖物件用）。adb 備援時以長一點的 swipe 近似。"""
+        n = self.fast()
+        if n is not None:
+            try:
+                n.swipe(x1, y1, x2, y2, ms, hold_ms=hold_ms)
+                return
+            except Exception as e:
+                self._nemu_failed(e)
+        self.shell(f"input draganddrop {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms + hold_ms)}")
 
     def rapid_tap(self, x: int, y: int, count: int = 20) -> None:
         """連點（壓力測試用）。"""

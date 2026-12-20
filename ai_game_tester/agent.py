@@ -15,6 +15,7 @@ from PIL import Image
 from .config import DEFAULT_EFFORT, DEFAULT_MODEL, SCREENSHOT_LONG_SIDE
 from .games import Game
 from .knowledge import NOTE_KINDS
+from . import usage as usage_mod
 
 ACTION_TYPES = ["tap", "double_tap", "long_press", "swipe", "hold_move", "rapid_tap", "text", "back",
                 "home", "wait", "relaunch", "background_resume", "network_drop"]
@@ -184,15 +185,13 @@ class ClaudeTester:
         self.system = SYSTEM + "\n\n# Game\n" + (game.hints or f"Package {game.package}.")
         if focus.strip():
             self.system += "\n\n# Developer's focus instructions\n" + focus.strip()
-        self.usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "calls": 0}
+        self.usage = usage_mod.empty()
         self.disabled_reason = ""
         self.use_fallbacks = True
 
     def cost_usd(self) -> float:
-        pin, pout = self.PRICES.get(self.model, (4, 20))
-        u = self.usage
-        return (u["input"] * pin + u["cache_write"] * pin * 1.25 + u["cache_read"] * pin * 0.1
-                + u["output"] * pout) / 1e6
+        """依 API 定價估算（含快取讀寫的不同價格）。"""
+        return usage_mod.cost_usd(self.usage, self.model)
 
     def _create(self, content: list):
         kw = dict(
@@ -245,12 +244,7 @@ class ClaudeTester:
             self.disabled_reason = f"沒有可用的 Claude 憑證（{e}）"
             return None, scale
 
-        u = resp.usage
-        self.usage["calls"] += 1
-        self.usage["input"] += u.input_tokens or 0
-        self.usage["output"] += u.output_tokens or 0
-        self.usage["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
-        self.usage["cache_write"] += getattr(u, "cache_creation_input_tokens", 0) or 0
+        usage_mod.add(self.usage, resp.usage, getattr(resp, "model", "") or self.model)
 
         if resp.stop_reason == "refusal":
             self.log("Claude 拒絕了這一步，改用隨機壓測")

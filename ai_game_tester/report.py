@@ -145,6 +145,8 @@ def build(run_dir: Path, knowledge: GameKnowledge | None = None) -> Path:
                   for c in chart_data]
     first = insts[0]["summary"] if insts else {}
     total_cost = sum((x["summary"].get("claude") or {}).get("cost_usd", 0) for x in insts)
+    total_tokens = sum((x["summary"].get("tokens") or {}).get("total", 0) for x in insts)
+    total_calls = sum((x["summary"].get("tokens") or {}).get("calls", 0) for x in insts)
     css_vars_light = "".join(f"--series-{i + 1}:{c};" for i, c in enumerate(SERIES_LIGHT))
     css_vars_dark = "".join(f"--series-{i + 1}:{c};" for i, c in enumerate(SERIES_DARK))
     page = f"""<!DOCTYPE html>
@@ -184,7 +186,7 @@ a{{color:var(--series-1)}} .note{{font-size:13px;color:var(--text-secondary);mar
 <h1>遊戲效能與 Bug 測試報告</h1>
 <div class="sub">{e(first.get('game', ''))}{(' · 目標 ' + e(first.get('target'))) if first.get('target') else ''} ·
  {e(time.strftime('%Y-%m-%d %H:%M', time.localtime(first.get('started', time.time()))))} ·
- {len(insts)} 台模擬器 · 模式 {e(first.get('mode', ''))}{f' · Claude 花費約 US${total_cost:.2f}' if total_cost else ''}</div>
+ {len(insts)} 台模擬器 · 模式 {e(first.get('mode', ''))}{f' · Claude {total_calls:,} 次呼叫、{total_tokens:,} tokens' if total_tokens else ''}{f' · 依 API 定價約 US${total_cost:.2f}' if total_cost else ''}</div>
 
 <h2>規格比較</h2>
 <div class="card"><table>

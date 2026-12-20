@@ -198,6 +198,9 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 | `run_test.py` | 命令列 |
 | `ai_game_tester/mumu.py` | MuMuManager 控制；只允許操作測試台自己的實例 |
 | `ai_game_tester/device.py` | adb：截圖、觸控、App 控制；測試台自己的 MuMu 實例優先走 `nemu.py` |
+| `ai_game_tester/autoplay/` | 即時遊戲自動駕駛（MOBA）：畫面判讀、決策、指揮層介面 |
+| `ai_game_tester/usage.py` | Token 用量：累加、依 API 定價估算、每局寫進總帳 |
+| `ai_game_tester/recorder.py` | 把模擬器畫面錄成 mp4 |
 | `ai_game_tester/nemu.py` | MuMu 內建截圖／觸控介面（`external_renderer_ipc.dll`）：截圖約 5～15 ms、觸控約 10 ms、支援多指 |
 | `ai_game_tester/profiles.py` | 手機規格、網路模擬、背景負載、斷網 |
 | `ai_game_tester/metrics.py` | 效能取樣（SurfaceFlinger 畫格時間、/proc） |
@@ -223,6 +226,49 @@ python run_test.py report results/20261213-153000   # 重新產生報告
 - 連不上或出錯會自動退回 adb，30 秒後再試。設定環境變數 `AGT_NO_NEMU=1` 可以強制全部走 adb。
 - 座標以目前方向的畫面為準（橫向遊戲就用橫向座標）。
 - 其他模擬器和實體手機仍然走 adb。
+
+## 即時遊戲自動駕駛（實驗中，目前支援傳說對決）
+
+Claude 每一步要思考幾秒，跟不上即時對戰，所以分成兩層：
+
+- **本機高頻層**（`ai_game_tester/autoplay/`）：每秒判斷約 8 次畫面並立即操作。
+  - 判讀：自己血量、敵方（紅）／我方（藍、綠）血條、塔的警告三角形、小地圖上自己的位置、技能是否冷卻、升級「+」。
+  - 行動：沿路線前進、普攻與技能、被塔鎖定就後退並記住位置（沒有兵線掩護不再靠近）、殘血撤退或回城、敵方英雄貼近時邊退邊打（搖桿和攻擊同時按＝多指）。
+- **指揮層**（Claude）：每隔幾秒讀 `state.json`，寫 `ctl.json` 下戰術：
+
+```json
+{"mode": "auto", "lane": "bottom", "aggression": 0.5}
+```
+
+`mode` 可以是 `auto`（沿路線自動打）、`push`（配合 `dir` 指定方向）、`hold`、`retreat`、`recall`、`stop`。
+
+```powershell
+python -m ai_game_tester.autoplay --index 2 --game aov --lane bottom --record
+```
+
+- 只能操作測試台自己的實例，而且需要 MuMu 內建介面（adb 太慢）。
+- 輸出在 `results/autoplay/<時間>/`：`autoplay.log`、`state.json`、`summary.json`，加上 `--record` 時還有 `match.mp4`。
+- 畫面配置在 `autoplay/layout.py`，用比例換算，不同解析度也能用；其他遊戲要另外寫一份配置。
+- 請只在人機或訓練模式使用，並留意遊戲的使用條款。
+
+## Token 用量紀錄
+
+每一局結束都會在 `results/token_usage.csv` 加一列，用 Excel 打開就能比較每局的用量。
+
+| 來源 | 何時記錄 | 怎麼算 |
+|---|---|---|
+| `api` | `ai`／`hybrid` 測試結束時（每台實例一列） | 加總每次 API 回應的 `usage` |
+| `claude-code` | 自動駕駛結束時 | 加總這段時間 Claude Code 對話記錄檔（`~/.claude/projects/<專案>/*.jsonl`）的 `usage`，同一則回覆只算一次 |
+
+欄位包含呼叫次數、輸入、輸出、快取讀取、快取寫入、總數，以及依 API 定價估算的美元費用。如果用 Claude 訂閱方案，實際不會照這個金額收費。各局的 `summary.json` 裡也有 `tokens` 欄位，HTML 報告標題列會顯示總數。
+
+回頭計算某段時間 Claude Code 的用量（本地時間）：
+
+```powershell
+python -m ai_game_tester.usage --since "2026-12-17 15:08" --until "2026-12-17 15:21" --label "5v5 人機" --save
+```
+
+實測發現：在 Claude Code 裡即時指揮時，每次呼叫都要重讀整段對話，所以用量主要是**快取讀取**，而且跟對話長度成正比。一場 13 分鐘的對戰約 1,170 萬 tokens（99% 是快取讀取），依 API 定價約 US$3.3。要省用量，指揮層可以開新的短對話，或只讀 `state.json`、少截圖。
 
 ## 測試
 

@@ -24,6 +24,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import actions as act
+from . import usage as usage_mod
 from . import config, monkey, profiles
 from .bugs import BugStore
 from .device import AdbError, Device
@@ -96,6 +97,7 @@ class TestRun(threading.Thread):
         self.last_crash_time = 0.0
         self._last_px: list | None = None
         self._same_screens = 0
+        self._same_since = 0.0
         self._black_since = 0.0
         self._left_to = ""               # 遊戲被帶離前景時，目前前景的 App
         self._rule_state: dict = {}
@@ -108,7 +110,10 @@ class TestRun(threading.Thread):
 
     def log(self, msg: str):
         line = f"[{time.strftime('%H:%M:%S')}] {self.name_}：{msg}"
-        self._log(line)
+        try:
+            self._log(line)
+        except Exception:   # noqa: BLE001 — 顯示失敗（例如主控台編碼）不能讓測試中止
+            pass
         with open(self.dir / "run.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
@@ -315,6 +320,7 @@ class TestRun(threading.Thread):
                 self.history.append(f"[系統] 離開遊戲，前景變成 {fg}")
             self._left_to = fg
             self._black_since, self._same_screens, self._last_px = 0.0, 0, None
+            self._same_since = 0.0
             return False
         self._left_to = ""
         im = Image.open(io.BytesIO(png)).convert("L").resize((64, 64))
@@ -333,12 +339,18 @@ class TestRun(threading.Thread):
         if self._last_px is not None:
             prev = self._last_px
             diff = sum(abs(a - b) for a, b in zip(px, prev)) / len(px)
-            self._same_screens = self._same_screens + 1 if diff < 0.5 else 0
-            if self._same_screens >= 5:
+            if diff < 0.5:
+                self._same_screens += 1
+                self._same_since = self._same_since or now
+            else:
+                self._same_screens, self._same_since = 0, 0.0
+            if (self._same_screens >= config.FREEZE_SAME_SCREENS
+                    and now - self._same_since >= config.FREEZE_SECONDS):
                 self.add_bug(category="freeze", severity="major", title="畫面對操作沒有反應",
-                             description="連續 5 次操作後畫面完全沒有變化（可能卡死或輸入失效）。",
+                             description=f"連續 {self._same_screens} 次操作、{now - self._same_since:.0f} 秒"
+                                         "畫面完全沒有變化（可能卡死或輸入失效）。",
                              screenshot_png=png, repro_steps=list(self.history)[-6:])
-                self._same_screens = 0
+                self._same_screens, self._same_since = 0, 0.0
         self._last_px = px
         return True
 
@@ -598,7 +610,16 @@ class TestRun(threading.Thread):
             "bugs": len(self.bugs.bugs), "coverage": self.coverage,
             "claude": dict(self.agent.usage, model=self.agent.model, cost_usd=round(self.agent.cost_usd(), 3))
             if self.agent else None,
+            "tokens": usage_mod.summary(self.agent.usage) if self.agent else None,
         }
+        if self.agent and self.agent.usage["calls"]:
+            try:   # 每局一列，累積在 results/token_usage.csv
+                usage_mod.record(self.agent.usage, label=self.run_id, source="api", game=self.game.name,
+                                 mode=self.opts.mode, instance=self.name_, duration_s=time.time() - self.t0,
+                                 note=self.profile.name if self.profile else "")
+                self.log("Token 用量：" + usage_mod.fmt(self.agent.usage))
+            except OSError as e:
+                self.log(f"寫入 token 總帳失敗：{e}")
         (self.dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         self.status.state = "已完成" if not self.status.state.startswith("錯誤") else self.status.state
         self.log(f"測試結束：Claude {self.status.step} 步、共 {self.status.actions} 個操作、"

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from ai_game_tester import actions, agent, bugs, metrics, monkey, profiles, report
+from ai_game_tester import actions, agent, bugs, config, metrics, monkey, profiles, report
 
 
 class FakeDev:
@@ -282,6 +282,25 @@ class TestScreenAndNativeCrash(unittest.TestCase):
         self.assertTrue(any("com.android.vending" in h for h in r.history))
         r.dev.fg = r.game.package
         self.assertTrue(r._check_screen(self._png(True)))
+
+    def test_freeze_needs_time_not_just_fast_actions(self):
+        r = self._run()
+        png = self._png(True)
+        for _ in range(10):                        # 操作很快：10 次都沒變化，但只過了一瞬間
+            r._check_screen(png)
+        self.assertEqual(len(r.bugs.bugs), 0)
+        r._same_since -= config.FREEZE_SECONDS     # 同一個畫面持續夠久 → 回報
+        r._check_screen(png)
+        self.assertEqual([b.category for b in r.bugs.bugs.values()], ["freeze"])
+
+    def test_log_display_error_does_not_abort(self):
+        r = self._run()
+
+        def bad(msg):
+            raise UnicodeEncodeError("cp950", msg, 0, 1, "illegal multibyte sequence")
+        r._log = bad
+        r.log("發現 BUG-001［major/freeze］")      # 不應該拋出
+        self.assertIn("BUG-001", (r.dir / "run.log").read_text(encoding="utf-8"))
 
     def test_native_crash_uses_tombstone(self):
         r = self._run()

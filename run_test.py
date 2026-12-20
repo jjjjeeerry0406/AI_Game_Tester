@@ -13,6 +13,13 @@ import argparse
 import sys
 
 from ai_game_tester import games, mumu, profiles, report
+
+# Windows 主控台預設 cp950，輸出導向檔案時印到「［」等字元會出錯：一律用 UTF-8
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 from ai_game_tester.runner import RunOptions
 from ai_game_tester.session import Session
 

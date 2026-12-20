@@ -274,6 +274,25 @@ class TestDeviceFastPath(unittest.TestCase):
         self.assertEqual(self.shell_cmds, ["input tap 1 1"])  # 重試成功，第二次改走 DLL
         self.assertIn(("down", 1, 2, 2), self.lib.events)
 
+    def test_verify_tolerates_fast_changing_screen(self):
+        """對戰中畫面一直變：adb 截圖（半秒）跟 DLL 截圖前那張對不上，但跟之後那張對得上 → 仍算同一台。"""
+        frames = [255 - self.lib.expected(), self.lib.expected()]
+        calls = {"n": 0}
+        real_capture = self.lib.nemu_capture_display
+
+        def changing(handle, display, size, pw, ph, buf):
+            r = real_capture(handle, display, size, pw, ph, buf)
+            if buf is not None and size:
+                f = frames[calls["n"] % 2]
+                calls["n"] += 1
+                ctypes.memmove(buf, np.ascontiguousarray(np.concatenate(
+                    [f[::-1], np.full(f.shape[:2] + (1,), 255, np.uint8)], axis=2)).tobytes(), len(f.tobytes()) // 3 * 4)
+            return r
+        self.lib.nemu_capture_display = changing
+        d = self._dev()
+        self.assertIsNotNone(d.fast())
+        self.assertEqual(self.adb_shots, 1)
+
     def test_runtime_error_falls_back_to_adb(self):
         d = self._dev()
         d.tap(1, 1)

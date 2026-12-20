@@ -162,8 +162,10 @@ class Nemu:
     def tap(self, x, y, ms: int = 40) -> None:
         self.swipe(x, y, x, y, ms)
 
-    def swipe(self, x1, y1, x2, y2, ms: int = 300, step_ms: int = 10) -> None:
-        """按下 → 每 step_ms 移動一點 → 放開。起終點相同就是長按。"""
+    def swipe(self, x1, y1, x2, y2, ms: int = 300, step_ms: int = 10, hold_ms: int = 0) -> None:
+        """按下 → 每 step_ms 移動一點 →（在終點停 hold_ms）→ 放開。起終點相同就是長按。
+
+        卡牌類遊戲（如皇室戰爭）要手指在放開前於終點停一下，才會認定落點。"""
         f = self._finger()
         try:
             self._down(f, x1, y1)
@@ -175,6 +177,10 @@ class Nemu:
                     time.sleep(delay)
                 if (x1, y1) != (x2, y2) or i == n:
                     self._down(f, x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n)
+            end = time.perf_counter() + hold_ms / 1000
+            while time.perf_counter() < end:
+                time.sleep(min(step_ms / 1000, max(0.0, end - time.perf_counter())))
+                self._down(f, x2, y2)
         finally:
             self._up(f)
 
